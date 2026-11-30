@@ -3,7 +3,7 @@ import BrokerConfigCard from '../components/BrokerConfigCard';
 import BrokerChannelCard from '../components/BrokerChannelCard';
 import QmtMirrorCard from '../components/QmtMirrorCard';
 import { selectCurrentMarket } from '../../../store/slices/uiSlice';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { BankOutlined } from '@ant-design/icons';
 import {
   Check,
@@ -55,15 +55,13 @@ const SettingsCenter: React.FC<SettingsCenterProps> = ({ userId, isActive }) => 
   const [showSecretKey, setShowSecretKey] = useState(false);
   const [secretKey, setSecretKey] = useState<string | null>(null);
 
-  const [activeTab, setActiveTab] = useState<'credentials' | 'brokers' | 'mirror'>('credentials');
-
   const isAdmin = useAppSelector(state => Boolean(state.auth.user?.is_admin));
-  const showBrokerSettings = currentMarket === 'US' && isAdmin;
+  const [activeTab, setActiveTab] = useState<'credentials' | 'brokers' | 'mirror'>(
+    currentMarket === 'US' && isAdmin ? 'brokers' : 'credentials'
+  );
+  const brokerConfigRef = useRef<HTMLDivElement>(null);
   const [brokerRevision, setBrokerRevision] = useState(0);
   const refreshBrokers = () => setBrokerRevision(value => value + 1);
-  useEffect(() => {
-    if (!showBrokerSettings) setActiveTab('credentials');
-  }, [showBrokerSettings]);
 
   // 大 QMT 真单镜像单独控制
   const SHOW_REAL_ENTRIES = false;
@@ -123,9 +121,9 @@ const SettingsCenter: React.FC<SettingsCenterProps> = ({ userId, isActive }) => 
   };
 
   useEffect(() => {
-    if (!isActive) return;
+    if (!isActive || activeTab !== 'credentials') return;
     fetchBootstrap();
-  }, [isActive, userId]);
+  }, [isActive, activeTab, userId]);
 
   if (!isActive) return null;
 
@@ -134,17 +132,15 @@ const SettingsCenter: React.FC<SettingsCenterProps> = ({ userId, isActive }) => 
       <div className="px-4 pt-4 pb-3 border-b border-gray-200 bg-gray-50/30 shrink-0">
         <h3 className="text-xl font-bold text-gray-800 flex items-center">
           <Settings className="mr-3 text-blue-600" size={24} />
-          {showBrokerSettings ? '交易设置' : '模拟交易设置'}
+          交易设置
         </h3>
-        <p className="text-xs text-gray-500 mt-1">
-          管理接入凭证与 API 密钥。
-        </p>
       </div>
 
       {/* 顶部切换按钮 */}
       <div className="px-4 py-3 bg-gray-50/30 shrink-0 flex items-center gap-2">
         <button
           onClick={() => setActiveTab('credentials')}
+          aria-pressed={activeTab === 'credentials'}
           className={`px-4 py-2 rounded-xl text-xs font-bold transition-colors ${
             activeTab === 'credentials'
               ? 'bg-white text-indigo-700 border border-indigo-200 shadow-sm'
@@ -152,21 +148,20 @@ const SettingsCenter: React.FC<SettingsCenterProps> = ({ userId, isActive }) => 
           }`}
         >
           <Key size={13} className="inline mr-1.5 -mt-0.5" />
-          接入凭证 / API 密钥
+          QuantMind 接入凭证 / API 密钥
         </button>
-        {showBrokerSettings && (
         <button
           onClick={() => setActiveTab('brokers')}
+          aria-pressed={activeTab === 'brokers'}
           className={`px-4 py-2 rounded-xl text-xs font-bold transition-colors ${
             activeTab === 'brokers'
               ? 'bg-white text-indigo-700 border border-indigo-200 shadow-sm'
               : 'bg-white/60 text-gray-500 border border-gray-200 hover:text-gray-700'
           }`}
         >
-          <BankOutlined className="inline mr-1.5 -mt-0.5" />
-          美股券商交易
+          <BankOutlined aria-hidden="true" className="inline mr-1.5 -mt-0.5" />
+          美股券商（长桥等）
         </button>
-        )}
         {SHOW_REAL_ENTRIES && currentMarket === 'CN' && (
         <button
           onClick={() => setActiveTab('mirror')}
@@ -278,17 +273,31 @@ const SettingsCenter: React.FC<SettingsCenterProps> = ({ userId, isActive }) => 
         </div>
         </div>
 
-        {showBrokerSettings && activeTab === 'brokers' && (
-        <div
-          className={`h-full bg-white rounded-3xl border border-gray-200 shadow-sm overflow-y-auto custom-scrollbar ${
-            activeTab === 'brokers' ? '' : 'hidden'
-          }`}
-        >
-          <div className="p-5 space-y-4">
-            <BrokerChannelCard market={currentMarket} revision={brokerRevision} onSelect={refreshBrokers} />
-            <BrokerConfigCard market={currentMarket} revision={brokerRevision} onSave={refreshBrokers} />
+        {activeTab === 'brokers' && (
+          <div className="h-full bg-white rounded-3xl border border-gray-200 shadow-sm overflow-y-auto custom-scrollbar">
+            {isAdmin ? (
+              <div className="p-5 space-y-4">
+                <BrokerChannelCard
+                  market="US"
+                  revision={brokerRevision}
+                  onSelect={refreshBrokers}
+                  onConfigure={() => brokerConfigRef.current?.scrollIntoView({ block: 'start' })}
+                />
+                <div ref={brokerConfigRef}>
+                  <BrokerConfigCard
+                    market="US"
+                    revision={brokerRevision}
+                    showTrading={currentMarket === 'US'}
+                    onSave={refreshBrokers}
+                  />
+                </div>
+              </div>
+            ) : (
+              <p role="status" className="p-5 text-sm text-gray-600">
+                配置长桥等美股券商需要管理员权限。请使用 QuantMind 管理员账户登录。
+              </p>
+            )}
           </div>
-        </div>
         )}
 
         {/* 大 QMT 真单镜像（仅 A 股，同上不挂载） */}

@@ -92,7 +92,14 @@ const FIELD_DEFS: Record<BrokerKey, FieldDef[]> = {
 
 const apiBase = `${SERVICE_URLS.API_GATEWAY}/api/v1`;
 
-export const BrokerConfigCard: React.FC<{ market: string; revision: number; onSave: () => void }> = ({ market, revision, onSave }) => {
+interface BrokerConfigCardProps {
+  market: string;
+  revision: number;
+  showTrading: boolean;
+  onSave: () => void;
+}
+
+export const BrokerConfigCard: React.FC<BrokerConfigCardProps> = ({ market, revision, showTrading, onSave }) => {
   const brokers = BROKERS_BY_MARKET[market.toUpperCase()] ?? [];
   const [selected, setSelected] = useState<BrokerKey | undefined>(brokers[0]?.key);
   const [values, setValues] = useState<Record<string, string>>({});
@@ -276,15 +283,21 @@ export const BrokerConfigCard: React.FC<{ market: string; revision: number; onSa
               配置步骤：① 在 Windows 上启动 TDX 桥（HTTP 服务）并确保通达信已登录；② 上方填写桥的 <b>局域网地址</b> 与 <b>Token</b>（两侧一致）；③ 保存后点「测试连接」应返回账户资金。注意：TDX 桥与 QMT 执行端是两条独立通道，同一市场只能选其一。
             </div>
           )}
-          {selected === 'longbridge' && <p className="text-xs text-gray-600">
-            在长桥开放平台为对应账户获取 API Key 授权。香港和新加坡实体支持券商模拟盘，美国实体支持实盘。
-          </p>}
+          {selected === 'longbridge' && (
+            <p className="text-xs text-gray-600">
+              开户地区按长桥账户所属地区选择。App Key、App Secret 和对应账户的 Access Token
+              可在长桥用户中心的「应用凭证」中获取。香港和新加坡账户可开通模拟盘。{' '}
+              <a href="https://open.longbridge.com/dashboard" target="_blank" rel="noreferrer"
+                className="text-indigo-600 underline">打开长桥用户中心</a>
+            </p>
+          )}
           {FIELD_DEFS[selected].map(({ name, label, sensitive, placeholder, options }) => {
             const isConfigured = configured[name];
+            const fieldId = `broker-${selected}-${name}`;
             return (
               <div key={name}>
                 <div className="text-xs font-medium text-gray-600 mb-1 flex items-center gap-2">
-                  {label}
+                  <label htmlFor={fieldId}>{label}</label>
                   {sensitive && isConfigured && (
                     <Tag color="green" className="!text-[10px] !mr-0">
                       <CheckCircleOutlined /> 已配置
@@ -293,6 +306,7 @@ export const BrokerConfigCard: React.FC<{ market: string; revision: number; onSa
                 </div>
                 {options ? (
                   <Select
+                    id={fieldId}
                     value={values[name] || (name === 'region' ? undefined : options[0].value)}
                     placeholder={placeholder}
                     onChange={(v) => setValues({ ...values, [name]: v })}
@@ -301,6 +315,7 @@ export const BrokerConfigCard: React.FC<{ market: string; revision: number; onSa
                   />
                 ) : (
                   <Input
+                    id={fieldId}
                     type={sensitive ? 'password' : 'text'}
                     autoComplete={sensitive ? 'new-password' : 'off'}
                     value={values[name] ?? ''}
@@ -332,7 +347,7 @@ export const BrokerConfigCard: React.FC<{ market: string; revision: number; onSa
           )}
         </div>
       )}
-      {selected === 'longbridge' && <LongbridgeTradingPanel revision={revision} />}
+      {selected === 'longbridge' && showTrading && <LongbridgeTradingPanel revision={revision} />}
     </div>
   );
 };

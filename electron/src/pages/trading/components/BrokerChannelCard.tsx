@@ -1,4 +1,4 @@
-/** 实盘券商通道卡（策略管理页）：按市场展示可用券商、配置状态、当前选中，可直接切换。 */
+/** 按市场展示可用券商、配置状态和当前使用的通道。 */
 import React, { useCallback, useEffect, useState } from 'react';
 import { Alert, Button, Tag, message } from 'antd';
 import { BankOutlined, CheckCircleOutlined, SettingOutlined } from '@ant-design/icons';
@@ -22,7 +22,14 @@ const MARKET_LABEL: Record<string, string> = {
 
 const T0_MARKETS = new Set(['HK', 'US', 'FUTURES', 'CRYPTO']);
 
-export const BrokerChannelCard: React.FC<{ market: string; revision: number; onSelect: () => void }> = ({ market, revision, onSelect }) => {
+interface BrokerChannelCardProps {
+    market: string;
+    revision: number;
+    onSelect: () => void;
+    onConfigure: () => void;
+}
+
+export const BrokerChannelCard: React.FC<BrokerChannelCardProps> = ({ market, revision, onSelect, onConfigure }) => {
     const [items, setItems] = useState<BrokerItem[]>([]);
     const [selected, setSelected] = useState<string | null>(null);
     const [loading, setLoading] = useState(false);
@@ -72,11 +79,6 @@ export const BrokerChannelCard: React.FC<{ market: string; revision: number; onS
         }
     };
 
-    const goSettings = () => {
-        // 跳到交易页「设置」tab（RealTradingPage 监听该事件切 tab）
-        window.dispatchEvent(new CustomEvent('goto-trading-settings', { detail: { market } }));
-    };
-
     const marketLabel = MARKET_LABEL[market.toUpperCase()] || market;
     const t0 = T0_MARKETS.has(market.toUpperCase());
 
@@ -95,7 +97,7 @@ export const BrokerChannelCard: React.FC<{ market: string; revision: number; onS
                         选择该市场使用的券商，并完成凭证配置；未配置的券商无法接收实盘委托。
                     </div>
                 </div>
-                <Button size="small" icon={<SettingOutlined />} onClick={goSettings}>
+                <Button size="small" icon={<SettingOutlined />} onClick={onConfigure}>
                     去配置凭证
                 </Button>
             </div>
