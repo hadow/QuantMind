@@ -38,6 +38,7 @@ router = APIRouter(prefix="/broker-config/longbridge")
 async def dashboard(
     response: Response,
     mode: Literal["SHADOW", "REAL"] | None = None,
+    view: Literal["home", "trading"] = "home",
     auth: AuthContext = Depends(require_admin),
     redis: RedisClient = Depends(get_redis),
 ):
@@ -56,7 +57,7 @@ async def dashboard(
         modes.append("SHADOW")
     if values.get("live_token"):
         modes.append("REAL")
-    selected_mode = mode or next(iter(modes), None)
+    selected_mode = mode or ("SHADOW" if view == "trading" else next(iter(modes), None))
     broker = LongbridgeBroker(values=values, paper=selected_mode == "SHADOW")
     try:
         broker.verify_owner(auth.user_id, auth.tenant_id)
@@ -71,7 +72,9 @@ async def dashboard(
         "source": "longbridge",
         "mode": selected_mode,
         "modes": modes,
-        **await read_dashboard(broker, auth.user_id, auth.tenant_id),
+        **await read_dashboard(
+            broker, auth.user_id, auth.tenant_id, trading_view=view == "trading"
+        ),
     }
 
 

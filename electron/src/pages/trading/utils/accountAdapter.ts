@@ -1,3 +1,4 @@
+import type { BrokerSnapshot } from '../../../hooks/useLongbridgeDashboard';
 import type { AccountInfo, RealTradingStatus } from '../../../services/realTradingService';
 
 export type TradingAccountMode = 'real' | 'simulation';
@@ -27,6 +28,23 @@ export interface TradingTopBarAccountInfo {
   total_pnl_percent: number;
   position_ratio: number;
   position_count: number;
+}
+
+export function buildLongbridgeTopBarAccountInfo(snapshot?: BrokerSnapshot): Partial<TradingTopBarAccountInfo> | undefined {
+  const account = snapshot?.account;
+  if (!account) return undefined;
+  const valuation = snapshot.valuation;
+  return {
+    total_asset: account.total_asset ?? undefined,
+    cash: account.available_cash ?? undefined,
+    frozen: account.frozen_cash ?? undefined,
+    market_value: account.market_value ?? valuation?.us_market_value ?? undefined,
+    position_count: Object.keys(account.positions).length,
+    position_ratio: account.total_asset != null && account.total_asset > 0 && account.market_value != null
+        ? account.market_value / account.total_asset : undefined,
+    daily_pnl: valuation?.change_from_prev_close ?? undefined,
+    floating_pnl: valuation?.unrealized_pnl ?? undefined,
+  };
 }
 
 const toFiniteNumber = (value: unknown, fallback = 0): number => {

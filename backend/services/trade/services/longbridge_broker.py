@@ -169,6 +169,7 @@ class LongbridgeBroker(BaseBroker):
                         "volume": 0.0,
                         "available_volume": 0.0,
                         "name": row.symbol_name,
+                        "currency": row.currency,
                         "cost_value": 0.0,
                     },
                 )
@@ -178,15 +179,15 @@ class LongbridgeBroker(BaseBroker):
         for pos in positions.values():
             cost_value = pos.pop("cost_value")
             pos["cost"] = cost_value / pos["volume"] if pos["volume"] else None
+        usd_cash = [c for c in balance.cash_infos if c.currency == "USD"]
         return {
             "currency": "USD",
             "total_asset": float(balance.net_assets),
             "cash": float(balance.total_cash),
-            "available_cash": sum(
-                float(c.available_cash)
-                for c in balance.cash_infos
-                if c.currency == "USD"
-            ),
+            "available_cash": sum(float(c.available_cash) for c in usd_cash),
+            "frozen_cash": sum(float(c.frozen_cash) for c in usd_cash),
+            # 长桥亚太账户 portfolio 的整户市值口径，余额已折合美元。
+            "market_value": float(balance.net_assets - balance.total_cash),
             "positions": positions,
         }
 
@@ -213,6 +214,7 @@ class LongbridgeBroker(BaseBroker):
                     "market",
                     "symbol",
                     "name",
+                    "currency",
                     "quantity",
                     "average_cost",
                     "position_side",
@@ -233,6 +235,7 @@ class LongbridgeBroker(BaseBroker):
                 volume = float(row["quantity"])
                 positions[symbol] = {
                     "name": row.get("name") or symbol,
+                    "currency": row.get("currency"),
                     "volume": -abs(volume)
                     if row.get("position_side") == "SHORT"
                     else volume,
@@ -245,6 +248,10 @@ class LongbridgeBroker(BaseBroker):
             if margin.currency == "USD" and margin.nlv
             else None,
             "cash": float(cash.total_amount) if cash and cash.total_amount else None,
+            "frozen_cash": float(cash.frozen_cash)
+            if cash and cash.frozen_cash
+            else None,
+            "market_value": None,
             "available_cash": float(cash.available_cash)
             if cash and cash.available_cash
             else None,

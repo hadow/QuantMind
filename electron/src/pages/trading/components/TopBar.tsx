@@ -9,27 +9,15 @@ import {
     Wifi,
 } from 'lucide-react';
 import type { DeployMode } from '../../../types/liveTrading';
-
-interface AccountInfo {
-    total_asset: number;
-    initial_equity: number;
-    day_open_equity: number;
-    month_open_equity: number;
-    cash: number;
-    market_value: number;
-    frozen: number;
-    daily_pnl: number;
-    daily_pnl_percent: number;
-    floating_pnl: number;
-    floating_pnl_percent: number;
-    total_pnl: number;
-    total_pnl_percent: number;
-    position_ratio: number;
-    position_count: number;
-}
+import type { BrokerSnapshot, LongbridgeAccountMode } from '../../../hooks/useLongbridgeDashboard';
+import { getMarketConfig } from '../../../config/marketConfig';
+import type { AppMarket } from '../../../store/slices/uiSlice';
+import { buildLongbridgeTopBarAccountInfo, type TradingTopBarAccountInfo } from '../utils/accountAdapter';
 
 interface TopBarProps {
-    accountInfo?: AccountInfo;
+    accountInfo?: TradingTopBarAccountInfo;
+    market?: AppMarket;
+    broker?: { mode: LongbridgeAccountMode; snapshot?: BrokerSnapshot };
     isConnected: boolean;
     strategyStatus: 'running' | 'starting' | 'stopped';
     tradingMode?: 'real' | 'simulation';
@@ -45,14 +33,19 @@ interface TopBarProps {
  */
 const TopBar: React.FC<TopBarProps> = ({
     accountInfo,
+    market = 'CN',
+    broker,
     isConnected,
     strategyStatus,
     tradingMode,
     runMode,
     orchestrationMode,
 }) => {
-    const info = accountInfo;
+    const account = broker?.snapshot?.account;
+    const info = broker ? buildLongbridgeTopBarAccountInfo(broker.snapshot) : accountInfo;
     const isLive = tradingMode === 'real';
+    const livePreview = broker?.mode === 'REAL';
+    const currency = getMarketConfig(market).currency;
     const formatMoney = (value?: number) => {
         if (value === undefined) return '—';
         return value.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -82,7 +75,8 @@ const TopBar: React.FC<TopBarProps> = ({
             ? 'bg-amber-400 animate-pulse'
             : 'bg-slate-300';
     const allocation = Math.max(0, Math.min(1, info?.position_ratio || 0));
-    const allocationPercent = allocation * 100;
+    const allocationPercent = broker && info?.position_ratio != null ? info.position_ratio * 100 : allocation * 100;
+    const hasAllocation = info?.position_ratio != null;
     const circumference = 2 * Math.PI * 42;
     const dailyPnl = info?.daily_pnl || 0;
     const floatingPnl = info?.floating_pnl || 0;
@@ -97,24 +91,24 @@ const TopBar: React.FC<TopBarProps> = ({
             tone: 'bg-indigo-50 text-indigo-600',
         },
         {
-            label: '持仓市值',
+            label: broker && account?.market_value == null ? '美股持仓市值' : '持仓市值',
             value: formatMoney(info?.market_value),
-            detail: `${info?.position_count || 0} 只持仓`,
+            detail: info?.position_count == null ? '—' : `${info.position_count} ${broker ? '项美股持仓' : '只持仓'}`,
             icon: PieChart,
             tone: 'bg-cyan-50 text-cyan-600',
         },
         {
-            label: '今日盈亏',
+            label: broker ? '美股持仓较昨收' : '今日盈亏',
             value: formatSignedMoney(info?.daily_pnl),
-            detail: formatPercent(info?.daily_pnl_percent, true),
+            detail: broker ? '现有持仓按常规时段报价估算' : formatPercent(info?.daily_pnl_percent, true),
             icon: dailyPnl >= 0 ? ArrowUpRight : ArrowDownRight,
             tone: dailyPnl > 0 ? 'bg-red-50 text-red-500' : dailyPnl < 0 ? 'bg-emerald-50 text-emerald-600' : 'bg-slate-50 text-slate-500',
             pnl: dailyPnl,
         },
         {
-            label: '浮动盈亏',
+            label: broker ? '美股持仓浮动盈亏' : '浮动盈亏',
             value: formatSignedMoney(info?.floating_pnl),
-            detail: formatPercent(info?.floating_pnl_percent, true),
+            detail: broker ? '按持仓成本与常规时段报价估算' : formatPercent(info?.floating_pnl_percent, true),
             icon: floatingPnl >= 0 ? ArrowUpRight : ArrowDownRight,
             tone: floatingPnl > 0 ? 'bg-red-50 text-red-500' : floatingPnl < 0 ? 'bg-emerald-50 text-emerald-600' : 'bg-slate-50 text-slate-500',
             pnl: floatingPnl,
@@ -122,23 +116,23 @@ const TopBar: React.FC<TopBarProps> = ({
     ];
 
     return (
-        <header className="relative shrink-0 overflow-hidden border-b border-slate-200/70 bg-white px-6 pb-5 pt-4">
+        <header className="relative max-h-[45vh] shrink-0 overflow-x-hidden overflow-y-auto border-b border-slate-200/70 bg-white px-6 pb-5 pt-4">
             <div className="pointer-events-none absolute -right-20 -top-32 h-72 w-72 rounded-full bg-indigo-100/50 blur-3xl" />
             <div className="relative mb-4 flex items-center justify-between gap-4">
                 <div className="flex items-center gap-3">
                     <div>
                         <div className="mb-0.5 flex items-center gap-2 text-[12px] font-extrabold uppercase tracking-[0.24em] text-slate-400">
-                            <span>{isLive ? 'Live trading' : 'Paper trading'}</span>
+                            <span>{livePreview ? 'Account overview' : isLive ? 'Live trading' : 'Paper trading'}</span>
                             <span className="h-px w-6 bg-slate-200" />
-                            <span>CN</span>
+                            <span>{market}</span>
                         </div>
                         <h1 className="text-xl font-black tracking-tight text-slate-900">
-                            {isLive ? '实盘交易仪表盘' : '模拟交易仪表盘'}
+                            {livePreview ? '长桥实盘账户（只读）' : isLive ? '实盘交易仪表盘' : '模拟交易仪表盘'}
                         </h1>
                     </div>
                     <span className="ml-1 inline-flex items-center gap-1.5 rounded-full border border-indigo-100 bg-indigo-50/70 px-2.5 py-1 text-[12px] font-bold text-indigo-600">
                         <Layers size={12} />
-                        {isLive ? '实盘账户' : '模拟账户'}
+                        {broker ? (livePreview ? '长桥实盘' : '长桥模拟账户') : isLive ? '实盘账户' : '模拟账户'}
                     </span>
                 </div>
                 <div className="flex items-center gap-2.5 text-[12px] font-semibold">
@@ -156,7 +150,7 @@ const TopBar: React.FC<TopBarProps> = ({
                 </div>
             </div>
 
-            <div className="relative grid grid-cols-1 gap-3 xl:grid-cols-[1.12fr_1.35fr_0.78fr]">
+            <div className="relative grid grid-cols-1 gap-3 lg:grid-cols-[1.12fr_1.35fr_0.78fr]">
                 {/* 总资产：浅色渐变主卡（靛蓝，左上更深） */}
                 <section className="relative min-h-[164px] overflow-hidden rounded-[22px] border border-indigo-100 bg-[linear-gradient(135deg,#e6ebff_0%,#f4f7ff_45%,#ffffff_100%)] px-6 py-5 text-slate-900 shadow-[0_8px_28px_-20px_rgba(15,23,42,0.25)]">
                     <div className="pointer-events-none absolute -right-12 -top-20 h-56 w-56 rounded-full bg-indigo-200/40 blur-2xl" />
@@ -167,18 +161,20 @@ const TopBar: React.FC<TopBarProps> = ({
                             <Activity size={15} className="text-indigo-500" />
                         </div>
                         <div className="mt-2 flex items-end gap-2 whitespace-nowrap">
-                            <span className="mb-1.5 text-lg font-medium text-slate-400">¥</span>
+                            <span className="mb-1.5 text-lg font-medium text-slate-400">{currency === 'CNY' ? '¥' : currency}</span>
                             <span className="font-mono text-[34px] font-bold leading-none tracking-[-0.045em] text-slate-900">{formatMoney(info?.total_asset)}</span>
                         </div>
-                        <div className="mt-3 flex items-center gap-2.5">
+                        {broker ? (
+                            <div className="mt-3 text-xs text-slate-500">现金总额（折合美元） <b>{formatMoney(account?.cash ?? undefined)}</b></div>
+                        ) : <div className="mt-3 flex items-center gap-2.5">
                             <span className={`font-mono text-sm font-bold ${pnlColor(totalPnl)}`}>{formatSignedMoney(info?.total_pnl)}</span>
                             <span className="rounded-md border border-slate-200/80 bg-white/70 px-2 py-0.5 font-mono text-[12px] text-slate-600 backdrop-blur-sm">
                                 累计 {formatPercent(info?.total_pnl_percent, true)}
                             </span>
-                        </div>
+                        </div>}
                         <div className="mt-auto flex items-center justify-between border-t border-slate-200/70 pt-3 text-[12px] text-slate-500">
-                            <span>初始权益 <b className="ml-1 font-mono font-semibold text-slate-700">{formatMoney(info?.initial_equity)}</b></span>
-                            <span className="inline-flex items-center gap-1.5"><span className="h-1 w-1 rounded-full bg-emerald-500" />{isLive ? '容器节点' : '本地沙箱'}</span>
+                            {broker ? <span>账户净资产折合美元</span> : <span>初始权益 <b className="ml-1 font-mono font-semibold text-slate-700">{formatMoney(info?.initial_equity)}</b></span>}
+                            <span className="inline-flex items-center gap-1.5"><span className="h-1 w-1 rounded-full bg-emerald-500" />{broker ? '长桥证券' : isLive ? '容器节点' : '本地沙箱'}</span>
                         </div>
                     </div>
                 </section>
@@ -223,7 +219,7 @@ const TopBar: React.FC<TopBarProps> = ({
                             />
                         </svg>
                         <div className="absolute inset-0 flex flex-col items-center justify-center">
-                            <span className="font-mono text-xl font-black tracking-tight text-slate-800">{info ? `${allocationPercent.toFixed(1)}%` : '—'}</span>
+                            <span className="font-mono text-xl font-black tracking-tight text-slate-800">{hasAllocation ? `${allocationPercent.toFixed(1)}%` : '—'}</span>
                             <span className="mt-0.5 text-[12px] font-semibold text-slate-400">当前仓位</span>
                         </div>
                     </div>
@@ -235,11 +231,11 @@ const TopBar: React.FC<TopBarProps> = ({
                         <div className="space-y-2 text-[12px]">
                             <div className="flex items-center justify-between gap-2">
                                 <span className="flex items-center gap-1.5 text-slate-500"><i className="h-1.5 w-1.5 rounded-full bg-indigo-500" />持仓</span>
-                                <b className="font-mono text-slate-700">{info ? `${allocationPercent.toFixed(1)}%` : '—'}</b>
+                                <b className="font-mono text-slate-700">{hasAllocation ? `${allocationPercent.toFixed(1)}%` : '—'}</b>
                             </div>
                             <div className="flex items-center justify-between gap-2">
                                 <span className="flex items-center gap-1.5 text-slate-500"><i className="h-1.5 w-1.5 rounded-full bg-slate-200" />现金</span>
-                                <b className="font-mono text-slate-700">{info ? `${(100 - allocationPercent).toFixed(1)}%` : '—'}</b>
+                                <b className="font-mono text-slate-700">{hasAllocation ? `${(100 - allocationPercent).toFixed(1)}%` : '—'}</b>
                             </div>
                         </div>
                     </div>

@@ -74,6 +74,7 @@ def sdk_contexts(monkeypatch):
                         quantity=Decimal(2),
                         available_quantity=Decimal(1),
                         cost_price=Decimal(99),
+                        currency="USD",
                     ),
                     Data(
                         symbol="AAPL261218C00200000.US",
@@ -81,6 +82,7 @@ def sdk_contexts(monkeypatch):
                         quantity=Decimal(1),
                         available_quantity=Decimal(1),
                         cost_price=Decimal("2.50"),
+                        currency="USD",
                     ),
                 ],
             )
@@ -93,7 +95,9 @@ def sdk_contexts(monkeypatch):
             total_cash=Decimal(800),
             cash_infos=[
                 Data(currency="HKD", available_cash=Decimal(9000)),
-                Data(currency="USD", available_cash=Decimal(750)),
+                Data(
+                    currency="USD", available_cash=Decimal(750), frozen_cash=Decimal(25)
+                ),
             ],
         )
     ]
@@ -122,7 +126,14 @@ def broker(**changes):
 
 
 def dashboard_request(
-    values, *, mode=None, user=USER, tenant=TENANT, admin=True, selected="longbridge"
+    values,
+    *,
+    mode=None,
+    view="home",
+    user=USER,
+    tenant=TENANT,
+    admin=True,
+    selected="longbridge",
 ):
     store = Data(
         client=FakeRedisClient(
@@ -145,7 +156,7 @@ def dashboard_request(
         ) as client:
             return await client.get(
                 "/api/v1/broker-config/longbridge/dashboard",
-                params={"mode": mode} if mode else {},
+                params={"view": view, **({"mode": mode} if mode else {})},
             )
 
     return asyncio.run(get())
@@ -210,6 +221,69 @@ def test_dashboard_reads_broker_fills_positions_and_indices(sdk_contexts):
     trade.submit_order.assert_not_called()
 
 
+def test_trading_dashboard_values_the_paper_holdings(sdk_contexts):
+    trade, quotes, config = sdk_contexts
+    option = "AAPL261218C00200000.US"
+    quotes.option_quote.return_value = [
+        Data(
+            symbol=option,
+            last_done=Decimal(3),
+            prev_close=Decimal("2.75"),
+            contract_multiplier=Decimal(100),
+        )
+    ]
+    result = dashboard_request(VALUES, view="trading", mode="SHADOW").json()
+    assert result["mode"] == "SHADOW" and result["indices"] == []
+    assert (
+        result["account"]["market_value"] == 200
+        and result["account"]["frozen_cash"] == 25
+    )
+    assert result["valuation"] == {
+        "us_market_value": 500,
+        "unrealized_pnl": 52,
+        "change_from_prev_close": 27,
+    }
+    quotes.quote.assert_called_once_with(["AAPL.US"])
+    quotes.option_quote.assert_called_once_with([option])
+    assert all(
+        c.args[2] == VALUES["paper_token"] for c in config.from_apikey.call_args_list
+    )
+    quotes.option_quote.return_value = []
+    partial = dashboard_request(VALUES, view="trading", mode="SHADOW").json()
+    assert partial["valuation"]["unrealized_pnl"] is None
+    assert partial["account"]["available_cash"] == 750
+    quotes.option_quote.return_value = [
+        Data(
+            symbol=option,
+            last_done=Decimal(3),
+            prev_close=Decimal(0),
+            contract_multiplier=Decimal(100),
+        )
+    ]
+    missing_close = dashboard_request(VALUES, view="trading", mode="SHADOW").json()[
+        "valuation"
+    ]
+    assert (
+        missing_close["unrealized_pnl"] == 52
+        and missing_close["change_from_prev_close"] is None
+    )
+    quotes.option_quote.side_effect = RuntimeError("private quote details")
+    denied = dashboard_request(VALUES, view="trading", mode="SHADOW").json()
+    assert "valuation" in denied["errors"] and "private quote" not in str(denied)
+    assert denied["account"]["total_asset"] == 1000
+    trade.stock_positions.return_value.channels[0].positions = []
+    quotes.quote.reset_mock()
+    empty = dashboard_request(VALUES, view="trading").json()
+    assert empty["mode"] == "SHADOW"
+    assert empty["valuation"] == {
+        "us_market_value": 0,
+        "unrealized_pnl": 0,
+        "change_from_prev_close": 0,
+    }
+    quotes.quote.assert_not_called()
+    trade.submit_order.assert_not_called()
+
+
 def test_live_only_dashboard_and_partial_data(sdk_contexts):
     trade, quotes, config = sdk_contexts
     trade.us_asset_overview.return_value = Data(
@@ -222,18 +296,28 @@ def test_live_only_dashboard_and_partial_data(sdk_contexts):
                 quantity="2.5",
                 average_cost="420",
                 position_side="LONG",
+                currency="USD",
             ),
         ],
         option_list=[],
     )
     trade.us_cash_and_buy_power.return_value = Data(
         margin_status=Data(nlv="", currency=""),
-        cash_list=[Data(currency="USD", total_amount="800", available_cash="750")],
+        cash_list=[
+            Data(
+                currency="USD",
+                total_amount="800",
+                available_cash="750",
+                frozen_cash="0",
+            )
+        ],
     )
     trade.today_executions.return_value = []
     trade.history_executions.side_effect = RuntimeError("private error details")
     quotes.quote.side_effect = RuntimeError("quote entitlements")
     values = {**VALUES, "paper_token": "", "region": "US"}
+    assert dashboard_request(values, view="trading").status_code == 409
+    config.from_apikey.assert_not_called()
     data = dashboard_request(values).json()
     assert data["mode"] == "REAL" and data["modes"] == ["REAL"]
     assert data["account"]["available_cash"] == 750

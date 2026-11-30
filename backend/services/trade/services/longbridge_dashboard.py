@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import timedelta, timezone
+from decimal import Decimal
 
 from backend.services.trade.services.longbridge_broker import (
     LongbridgeBroker,
@@ -41,6 +42,51 @@ def _indices(broker: LongbridgeBroker) -> list[dict]:
     return rows
 
 
+def _holding_valuation(broker: LongbridgeBroker, positions: dict) -> dict:
+    """当前美股持仓的常规时段报价估值。缺任一持仓的必要数据时不汇报部分合计。"""
+    equities, contracts = [], []
+    active = {symbol: pos for symbol, pos in positions.items() if pos["volume"] != 0}
+    for symbol in active:
+        if us_account_symbol(symbol, include_contracts=False):
+            equities.append(symbol)
+        else:
+            contracts.append(symbol)
+
+    marks = {}
+    for symbols, is_option in ((equities, False), (contracts, True)):
+        for offset in range(0, len(symbols), 500):
+            batch = symbols[offset : offset + 500]
+            quotes = (
+                broker.quotes.option_quote(batch)
+                if is_option
+                else broker.quotes.quote(batch)
+            )
+            for quote in quotes:
+                symbol = us_account_symbol(quote.symbol, include_contracts=True)
+                multiplier = quote.contract_multiplier if is_option else Decimal(1)
+                if quote.last_done > 0 and multiplier > 0:
+                    marks[symbol] = (quote.last_done, quote.prev_close, multiplier)
+
+    values, changes, profits = [], [], []
+    for symbol, pos in active.items():
+        if symbol not in marks or pos.get("currency") != "USD":
+            continue
+        price, prev_close, multiplier = marks[symbol]
+        units = Decimal(str(pos["volume"])) * multiplier
+        values.append(price * units)
+        if prev_close > 0:
+            changes.append((price - prev_close) * units)
+        if pos["cost"] is not None:
+            profits.append((price - Decimal(str(pos["cost"]))) * units)
+    return {
+        "us_market_value": float(sum(values)) if len(values) == len(active) else None,
+        "change_from_prev_close": float(sum(changes))
+        if len(changes) == len(active)
+        else None,
+        "unrealized_pnl": float(sum(profits)) if len(profits) == len(active) else None,
+    }
+
+
 def _recent_us_fills(today, history) -> list[dict]:
     from longbridge.openapi import OrderSide
 
@@ -72,7 +118,11 @@ def _recent_us_fills(today, history) -> list[dict]:
 
 
 async def read_dashboard(
-    broker: LongbridgeBroker, user_id: str, tenant_id: str
+    broker: LongbridgeBroker,
+    user_id: str,
+    tenant_id: str,
+    *,
+    trading_view: bool = False,
 ) -> dict:
     broker.verify_owner(user_id, tenant_id)
     errors = {}
@@ -106,13 +156,25 @@ async def read_dashboard(
         )
         return account, _recent_us_fills(today, history)
 
-    (account, executions), indices = await asyncio.gather(
-        trade_data(), section("indices", broker.read(_indices, broker), [])
-    )
+    valuation = None
+    if trading_view:
+        indices = []
+        account, executions = await trade_data()
+        if account is not None:
+            valuation = await section(
+                "valuation",
+                broker.read(_holding_valuation, broker, account["positions"]),
+                None,
+            )
+    else:
+        (account, executions), indices = await asyncio.gather(
+            trade_data(), section("indices", broker.read(_indices, broker), [])
+        )
     return {
         "account": account,
         "executions": executions,
         "indices": indices,
+        "valuation": valuation,
         "errors": errors,
         "updated_at": to_utc_iso(utc_now()),
     }

@@ -50,10 +50,11 @@ it('用一次只读请求显示长桥资金、持仓、成交和指数，切换�
     : Promise.resolve(Response.json(snapshot)));
   vi.stubGlobal('fetch', fetcher);
   renderHome();
-  expect(await screen.findByText('$5,678.90')).toBeVisible();
-  for (const label of ['示例持仓', 'AAPL.US', '标普 500', '+2.30%']) {
-    expect(screen.getByText(label)).toBeVisible();
-  }
+  await waitFor(() => {
+    for (const label of ['$5,678.90', '示例持仓', 'AAPL.US', '标普 500', '+2.30%']) {
+      expect(screen.getByText(label)).toBeVisible();
+    }
+  });
   expect(fetcher.mock.calls).toHaveLength(1);
   expect(fetcher.mock.calls[0][0]).toMatch(/\/broker-config\/longbridge\/dashboard$/);
   fireEvent.change(screen.getByRole('combobox', { name: '查看账户' }), { target: { value: 'REAL' } });
@@ -70,7 +71,7 @@ it('长桥未关联时说明原因，保留本地模拟首页', async () => {
   vi.stubGlobal('fetch', vi.fn(async () => Response.json({ source: 'local', reason: '请保存长桥凭证' })));
   renderHome();
   expect(await screen.findByText(/请保存长桥凭证/)).toBeVisible();
-  expect(screen.getByText('本地模拟资金')).toBeVisible();
+  await waitFor(() => expect(screen.getByText('本地模拟资金')).toBeVisible());
   expect(screen.getByText('平台行情')).toBeVisible();
 });
 

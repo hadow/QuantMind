@@ -1,86 +1,21 @@
-import React, { useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import React from 'react';
 import { Link } from 'react-router-dom';
 import { Card } from '../common/Card';
-import { SERVICE_URLS } from '../../config/services';
-import { authService } from '../../features/auth/services/authService';
-import { useAppSelector } from '../../store';
-import { getSessionGeneration } from '../../store/sessionBoundary';
+import type { BrokerSnapshot, LongbridgeAccountMode, LongbridgeDashboardState } from '../../hooks/useLongbridgeDashboard';
 
-type AccountMode = 'SHADOW' | 'REAL';
 type CardKind = 'market' | 'fund' | 'trade' | 'charts';
-interface BrokerSnapshot {
-  source: 'longbridge';
-  mode: AccountMode;
-  modes: AccountMode[];
-  updated_at: string;
-  account: {
-    total_asset: number | null;
-    cash: number | null;
-    available_cash: number | null;
-    positions: Record<string, { name: string; volume: number; available_volume: number | null; cost: number | null }>;
-  } | null;
-  indices: { symbol: string; name: string; price: number | null; change_pct: number | null; as_of: string | null }[];
-  executions: { trade_id: string; order_id: string; symbol: string; side: 'buy' | 'sell' | null;
-    quantity: number; price: number; executed_at: string }[];
-  errors: Partial<Record<'account' | 'indices' | 'today' | 'history', string>>;
-}
-type Dashboard = BrokerSnapshot | { source: 'local'; reason: string };
-
-async function loadDashboard(base: string, mode: AccountMode | undefined, signal: AbortSignal): Promise<Dashboard> {
-  const url = `${base}/api/v1/broker-config/longbridge/dashboard${mode ? `?mode=${mode}` : ''}`;
-  const response = await fetch(url, {
-    signal, cache: 'no-store', headers: { Authorization: `Bearer ${authService.getAccessToken()}` },
-  });
-  if (response.status === 403) return { source: 'local', reason: '当前登录账户无权查看此长桥账户' };
-  if (response.status === 404) throw new Error('当前 QuantMind 后端尚未提供长桥首页接口，请更新后端。');
-  if (!response.ok) {
-    const detail = (await response.json().catch(() => null))?.detail;
-    throw new Error(typeof detail === 'string' ? detail : `读取长桥数据失败（HTTP ${response.status}）`);
-  }
-  const data = await response.json().catch(() => null);
-  if (data?.source !== 'longbridge' && data?.source !== 'local') {
-    throw new Error('当前服务器未返回长桥首页数据，请检查 QuantMind 后端地址和版本。');
-  }
-  return data;
-}
-
-export function useLongbridgeDashboard(enabled: boolean) {
-  const user = useAppSelector(state => state.auth.user);
-  const tenant = authService.getTenantId();
-  const session = getSessionGeneration();
-  const base = SERVICE_URLS.API_GATEWAY;
-  const [choice, setChoice] = useState<{ session: number; mode?: AccountMode }>();
-  const mode = choice?.session === session ? choice.mode : undefined;
-  const query = useQuery({
-    queryKey: ['longbridge-dashboard', base, tenant, user?.id, session, mode ?? 'auto'],
-    queryFn: ({ signal }) => loadDashboard(base, mode, signal),
-    enabled: enabled && !!user,
-    retry: false, staleTime: 0, gcTime: 0, refetchInterval: 30_000,
-  });
-  return {
-    data: query.isError ? undefined : query.data,
-    error: query.error?.message,
-    fetching: query.isFetching,
-    mode,
-    select: (next?: AccountMode) => setChoice({ session, mode: next }),
-    refresh: () => void query.refetch(),
-  };
-}
-
-type DashboardState = ReturnType<typeof useLongbridgeDashboard>;
-const modeNames: Record<AccountMode, string> = { SHADOW: '券商模拟', REAL: '实盘' };
+const modeNames: Record<LongbridgeAccountMode, string> = { SHADOW: '券商模拟', REAL: '实盘' };
 const eastern = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'America/New_York', month: '2-digit', day: '2-digit',
   hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
 });
-const time = (value: string | null) => value ? eastern.format(new Date(value)) : '—';
+export const formatLongbridgeTime = (value: string | null) => value ? eastern.format(new Date(value)) : '—';
 const dollars = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
 const money = (value: number | null) => value == null ? '—' : dollars.format(value);
 const amount = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 8 });
 const number = (value: number | null) => value == null ? '—' : amount.format(value);
 
-export function LongbridgeSourceBar({ state }: { state: DashboardState }) {
+export function LongbridgeSourceBar({ state }: { state: LongbridgeDashboardState }) {
   const { data, error, fetching, select } = state;
   return (
     <div className="mx-6 mb-2 flex flex-wrap items-center gap-x-4 gap-y-1 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs text-slate-600">
@@ -91,11 +26,11 @@ export function LongbridgeSourceBar({ state }: { state: DashboardState }) {
           <strong className="text-slate-800">长桥证券</strong>
           <label>查看账户{' '}
             <select className="rounded border px-2 py-1" value={data.mode}
-              onChange={event => select(event.target.value as AccountMode)}>
+              onChange={event => select(event.target.value as LongbridgeAccountMode)}>
               {data.modes.map(mode => <option key={mode} value={mode}>{modeNames[mode]}</option>)}
             </select>
           </label>
-          <span>更新于 {time(data.updated_at)} 美东</span>
+          <span>更新于 {formatLongbridgeTime(data.updated_at)} 美东</span>
         </>
       ) : <span>正在读取长桥账户与行情…</span>}
       {error && state.mode && <button type="button" onClick={() => select()}>重新选择可用账户</button>}
@@ -134,7 +69,7 @@ function BrokerData({ kind, data }: { kind: CardKind; data: BrokerSnapshot }) {
         {data.indices.map(row => <tr key={row.symbol}>
           <td>{row.name}</td><td>{row.price === null ? '暂无报价' : number(row.price)}</td>
           <td>{row.change_pct === null ? '—' : `${row.change_pct > 0 ? '+' : ''}${row.change_pct.toFixed(2)}%`}</td>
-          <td>{time(row.as_of)}</td>
+          <td>{formatLongbridgeTime(row.as_of)}</td>
         </tr>)}
       </DataTable>
       {data.indices.some(row => row.price === null) && (
@@ -150,7 +85,7 @@ function BrokerData({ kind, data }: { kind: CardKind; data: BrokerSnapshot }) {
       {data.executions.length > 0 ? (
         <DataTable columns={['美东时间', '代码', '方向', '数量', '成交价 (USD)']}>
           {data.executions.map(fill => <tr key={`${fill.order_id}-${fill.trade_id}`}>
-            <td>{time(fill.executed_at)}</td><td>{fill.symbol}</td>
+            <td>{formatLongbridgeTime(fill.executed_at)}</td><td>{fill.symbol}</td>
             <td>{fill.side === 'buy' ? '买入' : fill.side === 'sell' ? '卖出' : '—'}</td>
             <td>{number(fill.quantity)}</td><td>{number(fill.price)}</td>
           </tr>)}
@@ -179,7 +114,7 @@ function BrokerData({ kind, data }: { kind: CardKind; data: BrokerSnapshot }) {
   </DataTable>;
 }
 
-export function LongbridgeDashboardCard({ kind, state }: { kind: CardKind; state: DashboardState }) {
+export function LongbridgeDashboardCard({ kind, state }: { kind: CardKind; state: LongbridgeDashboardState }) {
   return <Card title={titles[kind]} background={kind} height="100%">
     <div className="flex h-full min-h-0 flex-col gap-2 overflow-auto text-sm text-slate-700">
       {state.data?.source === 'longbridge' ? <BrokerData kind={kind} data={state.data} />

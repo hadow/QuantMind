@@ -39,9 +39,10 @@ interface SettingsCenterProps {
   userId: string;
   isActive: boolean;
   openBrokerSettings?: boolean;
+  onBrokerChange?: () => void;
 }
 
-const SettingsCenter: React.FC<SettingsCenterProps> = ({ userId, isActive, openBrokerSettings }) => {
+const SettingsCenter: React.FC<SettingsCenterProps> = ({ userId, isActive, openBrokerSettings, onBrokerChange }) => {
   const currentMarket = useAppSelector(selectCurrentMarket);
   const apiGatewayBase = SERVICE_URLS.API_GATEWAY.replace(/\/+$/, '');
   const authHeader = () => ({
@@ -62,7 +63,10 @@ const SettingsCenter: React.FC<SettingsCenterProps> = ({ userId, isActive, openB
   );
   const brokerConfigRef = useRef<HTMLDivElement>(null);
   const [brokerRevision, setBrokerRevision] = useState(0);
-  const refreshBrokers = () => setBrokerRevision(value => value + 1);
+  const refreshBrokers = () => {
+    setBrokerRevision(value => value + 1);
+    onBrokerChange?.();
+  };
 
   // 大 QMT 真单镜像单独控制
   const SHOW_REAL_ENTRIES = false;

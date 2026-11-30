@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useLocation } from 'react-router-dom';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { LayoutDashboard, PieChart, FileText, Settings, User, ClipboardList, Clock, ShieldCheck } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { Button, Collapse, Modal, Spin, Tag, message } from 'antd';
@@ -13,13 +14,18 @@ import TradingHistory from './tabs/TradingHistory';
 import SettingsCenter from './tabs/SettingsCenter';
 import RiskControlTab from './tabs/RiskControl';
 import ReplayPage from './tabs/ReplayPage';
-import type { RealTradingStatus, AccountInfo, PreflightCheckResponse, PreflightCheckItem } from '../../services/realTradingService';
+import { realTradingService, type RealTradingStatus, type PreflightCheckResponse, type PreflightCheckItem } from '../../services/realTradingService';
 import { authService } from '../../features/auth/services/authService';
 import type { StrategyFile } from '../../types/backtest/strategy';
 import { useAppSelector } from '../../store';
 import { selectCurrentMarket } from '../../store/slices/uiSlice';
+import { getSessionGeneration } from '../../store/sessionBoundary';
+import { SERVICE_URLS } from '../../config/services';
+import { getMarketConfig } from '../../config/marketConfig';
+import { formatLongbridgeTime, LongbridgeDashboardCard } from '../../components/modules/LongbridgeDashboard';
+import { useLongbridgeDashboard, type LongbridgeAccountMode } from '../../hooks/useLongbridgeDashboard';
 import { useTradeWebSocket } from '../../hooks/useTradeWebSocket';
-import { buildTradingTopBarAccountInfo, resolveTradingAccountMode } from './utils/accountAdapter';
+import { buildTradingTopBarAccountInfo } from './utils/accountAdapter';
 import LiveTradeConfigWizard from './components/LiveTradeConfigWizard';
 import type { DeployMode, ExecutionConfig, LiveTradeConfig } from '../../types/liveTrading';
 
@@ -95,8 +101,31 @@ const RealTradingPage: React.FC = () => {
     });
     // 仅保留模拟交易：页内无切换入口，强制 simulation（store 由 useTradingModeInitialization 兜底）
     const tradingMode: TradingMode = 'simulation';
+    const user = useAppSelector(state => state.auth.user);
+    const session = getSessionGeneration();
+    const accountScope = JSON.stringify([SERVICE_URLS.API_GATEWAY, authService.getTenantId(), user?.id, session]);
+    const [sourceChoice, setSourceChoice] = useState<{ scope: string; value: LongbridgeAccountMode | 'local' }>();
+    const canReadBroker = currentMarket === 'US' && !!user?.is_admin;
+    const selectedSource = sourceChoice?.scope === accountScope ? sourceChoice.value : 'SHADOW';
+    const preferred = canReadBroker ? selectedSource : 'local';
+    const brokerMode = preferred === 'REAL' ? 'REAL' : 'SHADOW';
+    const queryClient = useQueryClient();
+    const broker = useLongbridgeDashboard(preferred !== 'local', brokerMode);
+    const useLocalAccount = preferred === 'local' || broker.data?.source === 'local';
+    const snapshot = !useLocalAccount && broker.data?.source === 'longbridge' ? broker.data : undefined;
+    const localAccount = useQuery({
+        queryKey: ['trading-simulation-account', accountScope, tenantId, userId, currentMarket],
+        queryFn: () => realTradingService.getRuntimeAccount(userId, tenantId, tradingMode, currentMarket),
+        enabled: useLocalAccount && !!user && !!authService.getAccessToken(),
+        refetchInterval: 5000, retry: false, gcTime: 0,
+    });
+    const accountInfo = useLocalAccount && !localAccount.isError ? localAccount.data ?? null : null;
+    const refreshLocalAccount = localAccount.refetch;
+    const refreshAccount = () => {
+        if (useLocalAccount) void refreshLocalAccount();
+        if (preferred !== 'local') broker.refresh();
+    };
     const [status, setStatus] = useState<RealTradingStatus | null>(null);
-    const [accountInfo, setAccountInfo] = useState<AccountInfo | null>(null);
     const [preflightResult, setPreflightResult] = useState<PreflightCheckResponse | null>(null);
     const [preflightModalOpen, setPreflightModalOpen] = useState(false);
     const [preflightLoading, setPreflightLoading] = useState(false);
@@ -124,20 +153,14 @@ const RealTradingPage: React.FC = () => {
         if (!token) {
             setPollingPausedByAuth(true);
             setStatus(null);
-            setAccountInfo(null);
             setEffectiveExecutionConfig(null);
             return;
         }
 
         isFetchingRef.current = true;
         try {
-            const { realTradingService } = await import('../../services/realTradingService');
             const statusData = await realTradingService.getStatus(userId, tradingMode, tenantId);
-            const runtimeMode = resolveTradingAccountMode(statusData?.mode, tradingMode);
-            const accountData = await realTradingService.getRuntimeAccount(userId, tenantId, runtimeMode, currentMarket).catch(() => null);
-
             setStatus(statusData);
-            setAccountInfo(accountData);
             setEffectiveExecutionConfig(statusData?.execution_config || null);
             setEffectiveLiveTradeConfig(statusData?.live_trade_config || null);
             setPollingPausedByAuth(false);
@@ -146,7 +169,6 @@ const RealTradingPage: React.FC = () => {
             if (httpStatus === 401) {
                 setPollingPausedByAuth(true);
                 setStatus(null);
-                setAccountInfo(null);
                 setEffectiveExecutionConfig(null);
                 setEffectiveLiveTradeConfig(null);
                 return;
@@ -160,7 +182,6 @@ const RealTradingPage: React.FC = () => {
             }
 
             setStatus(null);
-            setAccountInfo(null);
             setEffectiveExecutionConfig(null);
             setEffectiveLiveTradeConfig(null);
         } finally {
@@ -180,15 +201,20 @@ const RealTradingPage: React.FC = () => {
             console.log('Manual refresh event triggered');
             fetchData();
         };
-        window.addEventListener('refresh-account-data', handleManualRefresh);
         window.addEventListener('refresh-strategy-status', handleManualRefresh);
 
         return () => {
             clearInterval(interval);
-            window.removeEventListener('refresh-account-data', handleManualRefresh);
             window.removeEventListener('refresh-strategy-status', handleManualRefresh);
         };
     }, [fetchData, pollingPausedByAuth]);
+
+    useEffect(() => {
+        if (!useLocalAccount || !user) return;
+        const refresh = () => { void refreshLocalAccount(); };
+        window.addEventListener('refresh-account-data', refresh);
+        return () => window.removeEventListener('refresh-account-data', refresh);
+    }, [useLocalAccount, user, refreshLocalAccount]);
 
     useEffect(() => {
         if (!pollingPausedByAuth) return;
@@ -213,7 +239,8 @@ const RealTradingPage: React.FC = () => {
         enabled: !pollingPausedByAuth,
         onTradeEvent: useCallback(() => {
             fetchData();
-        }, [fetchData]),
+            if (useLocalAccount) void refreshLocalAccount();
+        }, [fetchData, useLocalAccount, refreshLocalAccount]),
     });
 
     const runtimeStatus = status?.status;
@@ -235,7 +262,6 @@ const RealTradingPage: React.FC = () => {
         liveTradeConfig: LiveTradeConfig,
     ): Promise<boolean> => {
         try {
-            const { realTradingService } = await import('../../services/realTradingService');
             const startResp = await realTradingService.start(
                 userId,
                 strategyId,
@@ -269,7 +295,6 @@ const RealTradingPage: React.FC = () => {
             fetchData();
             return true;
         } catch (err: unknown) {
-            const { realTradingService } = await import('../../services/realTradingService');
             const precheckFailure = realTradingService.extractTradingPrecheckFailure(err);
             if (precheckFailure) {
                 setPreflightStage('trading-readiness');
@@ -323,7 +348,6 @@ const RealTradingPage: React.FC = () => {
         setWizardOpen(false);
 
         try {
-            const { realTradingService } = await import('../../services/realTradingService');
             const tradingReadiness = await Promise.race([
                 realTradingService.getTradingPrecheck(mode),
                 new Promise<never>((_, reject) =>
@@ -395,7 +419,6 @@ const RealTradingPage: React.FC = () => {
             message.success('自检通过，请确认后启动运行容器');
         } catch (err: unknown) {
             if (requestSeq !== preflightRequestSeqRef.current) return;
-            const { realTradingService } = await import('../../services/realTradingService');
             const friendly = realTradingService.getFriendlyError(err);
             setPreflightLoadError(friendly);
             setPreflightLoading(false);
@@ -455,7 +478,6 @@ const RealTradingPage: React.FC = () => {
         }
         try {
             const currentStrategyId = status?.strategy?.id;
-            const { realTradingService } = await import('../../services/realTradingService');
             await realTradingService.stop(userId, tenantId);
 
             // 10万并发架构核心：从 Redis 匹配池移除策略
@@ -473,7 +495,6 @@ const RealTradingPage: React.FC = () => {
             setEffectiveLiveTradeConfig(null);
             fetchData();
         } catch (err: unknown) {
-            const { realTradingService } = await import('../../services/realTradingService');
             const errorMsg = realTradingService.getFriendlyError(err);
             // 如果是404或策略未运行，给出更友好的提示
             if (errorMsg.includes('404') || errorMsg.includes('未运行') || errorMsg.includes('not running')) {
@@ -512,15 +533,43 @@ const RealTradingPage: React.FC = () => {
                 {/* 账户概览：TopBar 自带背景与下边框，按内容自然高度占位 */}
                 <div className="relative z-10 shrink-0">
                     <TopBar
-                        isConnected={!!status}
+                        isConnected={useLocalAccount ? !!accountInfo && !accountInfo.account_unavailable_reason : !!snapshot?.account}
                         strategyStatus={strategyStatus}
                         tradingMode={tradingMode}
+                        market={currentMarket}
+                        broker={useLocalAccount ? undefined : { mode: brokerMode, snapshot }}
                         runMode={resolvedRunMode}
                         orchestrationMode={resolvedOrchestrationMode}
-                        accountInfo={(() => {
-                            return accountInfo ? buildTradingTopBarAccountInfo(accountInfo, status) : undefined;
-                        })()}
+                        accountInfo={accountInfo ? buildTradingTopBarAccountInfo(accountInfo, status) : undefined}
                     />
+                    {currentMarket === 'US' && (
+                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-slate-200 bg-white px-6 py-2 text-xs text-slate-600">
+                            <label>账户数据来源{' '}
+                                <select className="rounded border px-2 py-1" disabled={!canReadBroker}
+                                    value={useLocalAccount ? 'local' : brokerMode}
+                                    onChange={event => setSourceChoice({ scope: accountScope, value: event.target.value as LongbridgeAccountMode | 'local' })}>
+                                    <option value="SHADOW">长桥模拟账户</option>
+                                    <option value="local">QuantMind 本地模拟</option>
+                                    <option value="REAL">长桥实盘（只读）</option>
+                                </select>
+                            </label>
+                            {!canReadBroker && <span>长桥账户由关联账户的管理员查看。</span>}
+                            {preferred !== 'local' && (broker.error || snapshot?.errors.account) &&
+                                <span role="alert">{broker.error || snapshot?.errors.account}</span>}
+                            {preferred !== 'local' && broker.data?.source === 'local' && <span>{broker.data.reason}</span>}
+                            {!useLocalAccount && <span>策略管理与手动任务使用 QuantMind 本地模拟账户。</span>}
+                            {snapshot && <span>更新于 {formatLongbridgeTime(snapshot.updated_at)} 美东</span>}
+                            {snapshot?.account && snapshot.valuation === undefined && <span>更新 QuantMind 后端可读取持仓估值。</span>}
+                            {snapshot && (snapshot.errors.valuation || snapshot.valuation?.unrealized_pnl === null || snapshot.valuation?.change_from_prev_close === null) &&
+                                <span>美股持仓估值数据不完整。{snapshot.errors.valuation}</span>}
+                            <div className="ml-auto flex gap-4">
+                                {activeTab !== 'settings' && <button className="text-indigo-700" type="button" onClick={() => setActiveTab('settings')}>美股券商设置</button>}
+                                <button className="text-indigo-700 disabled:opacity-50" type="button"
+                                    disabled={(useLocalAccount && localAccount.isFetching) || (preferred !== 'local' && broker.fetching)}
+                                    onClick={refreshAccount}>刷新账户</button>
+                            </div>
+                        </div>
+                    )}
                 </div>
 
                 <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -580,7 +629,7 @@ const RealTradingPage: React.FC = () => {
                             </div>
                             <div className="mt-1.5 truncate font-mono text-[12px] text-slate-400" title={userId}>{userId}</div>
                             <div className="mt-2 flex items-center gap-1.5 text-[12px] font-medium text-slate-400">
-                                <span className="rounded bg-slate-100 px-1.5 py-0.5">A 股</span>
+                                <span className="rounded bg-slate-100 px-1.5 py-0.5">{getMarketConfig(currentMarket).label}</span>
                                 <span>本地安全沙箱</span>
                             </div>
                         </div>
@@ -611,21 +660,22 @@ const RealTradingPage: React.FC = () => {
                             />
                         )}
                         {activeTab === 'position' && (
-                            <PositionMonitor
+                            useLocalAccount ? <PositionMonitor
                                 userId={userId}
                                 isActive={activeTab === 'position'}
                                 accountInfo={accountInfo}
-                            />
+                            /> : <LongbridgeDashboardCard kind="charts" state={broker} />
                         )}
                         {activeTab === 'history' && (
-                            <TradingHistory
+                            useLocalAccount ? <TradingHistory
                                 userId={userId}
                                 isActive={activeTab === 'history'}
                                 tradingMode={tradingMode}
-                            />
+                            /> : <LongbridgeDashboardCard kind="trade" state={broker} />
                         )}
                         {activeTab === 'risk' && <RiskControlTab tenantId={tenantId} />}
-                        {activeTab === 'settings' && <SettingsCenter userId={userId} isActive openBrokerSettings={openBrokerSettings} />}
+                        {activeTab === 'settings' && <SettingsCenter userId={userId} isActive openBrokerSettings={openBrokerSettings}
+                            onBrokerChange={() => void queryClient.resetQueries({ queryKey: ['longbridge-dashboard'] })} />}
                         {activeTab === 'replay' && <ReplayPage />}
                     </TradingMain>
                 </div>
