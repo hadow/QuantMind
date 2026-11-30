@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { useLocation } from 'react-router-dom';
 import { LayoutDashboard, PieChart, FileText, Settings, User, ClipboardList, Clock, ShieldCheck } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { Button, Collapse, Modal, Spin, Tag, message } from 'antd';
@@ -75,7 +76,9 @@ const getErrorHttpStatus = (err: unknown): number | undefined => {
 
 const RealTradingPage: React.FC = () => {
     const currentMarket = useAppSelector(selectCurrentMarket);
-    const [activeTab, setActiveTab] = useState<ActiveTab>('manage');
+    const { state } = useLocation();
+    const openBrokerSettings = state?.openBrokerSettings === true;
+    const [activeTab, setActiveTab] = useState<ActiveTab>(openBrokerSettings ? 'settings' : 'manage');
 
     const [tenantId] = useState<string>(getEnvTenantId);
     const [userId] = useState(() => {
@@ -622,7 +625,7 @@ const RealTradingPage: React.FC = () => {
                             />
                         )}
                         {activeTab === 'risk' && <RiskControlTab tenantId={tenantId} />}
-                        {activeTab === 'settings' && <SettingsCenter userId={userId} isActive={activeTab === 'settings'} />}
+                        {activeTab === 'settings' && <SettingsCenter userId={userId} isActive openBrokerSettings={openBrokerSettings} />}
                         {activeTab === 'replay' && <ReplayPage />}
                     </TradingMain>
                 </div>

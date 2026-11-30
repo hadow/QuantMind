@@ -42,12 +42,18 @@ def resolved_broker(redis, market: str) -> str:
     return fallback
 
 
-def read_broker_config(redis: RedisClient, broker: str) -> dict[str, str]:
+def read_broker_config(
+    redis: RedisClient, broker: str, *, strict: bool = False
+) -> dict[str, str]:
     if not redis.client:
+        if strict:
+            raise ValueError("暂时无法读取券商配置")
         return {}
     try:
         raw = redis.client.get(_CONFIG_KEY.format(broker=broker))
         return json.loads(raw) if raw else {}
     except Exception as exc:  # noqa: BLE001
+        if strict:
+            raise ValueError("暂时无法读取券商配置") from exc
         logger.warning("读取券商配置失败 broker=%s: %s", broker, exc)
         return {}

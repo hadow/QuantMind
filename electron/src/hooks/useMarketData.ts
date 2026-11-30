@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { marketService, MarketOverviewResponse, type MarketId } from '../services/marketService';
 
 export interface UseMarketDataOptions {
+  enabled?: boolean;
   autoRefresh?: boolean;
   refreshInterval?: number;
   market?: MarketId;
@@ -31,6 +32,7 @@ export const useMarketData = (options: UseMarketDataOptions = {}): UseMarketData
 
   const { data, error, isLoading, isError, refetch } = useQuery<MarketOverviewResponse, Error>({
     queryKey: ['marketData', market],
+    enabled: options.enabled,
     queryFn: async () => {
       const response = await marketService.getMarketOverview(market);
       if (response.success && response.data) {

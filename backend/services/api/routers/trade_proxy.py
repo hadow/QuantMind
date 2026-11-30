@@ -45,7 +45,7 @@ _SLOW_PATH_TIMEOUT_SECONDS = float(os.getenv("TRADE_PROXY_SLOW_TIMEOUT_SECONDS",
 
 
 def _resolve_proxy_timeout(path: str) -> httpx.Timeout:
-    if "/manual-executions" in path:
+    if "/manual-executions" in path or path == "/api/v1/broker-config/longbridge/dashboard":
         return httpx.Timeout(_SLOW_PATH_TIMEOUT_SECONDS, connect=3.0)
     return httpx.Timeout(10.0, connect=3.0)
 

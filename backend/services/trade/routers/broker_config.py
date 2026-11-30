@@ -329,7 +329,7 @@ async def select_market_broker(
 
 
 class BrokerTestRequest(BaseModel):
-    values: dict[str, str] = Field(default_factory=dict, description="当前表单值（测试前自动保存）")
+    values: dict[str, str] = Field(default_factory=dict, description="当前表单值（长桥凭证须另行保存）")
     trade_env: str | None = Field(None, description="覆盖交易环境（REAL/SIMULATE），不影响已保存配置")
 
 
@@ -342,7 +342,7 @@ async def test_broker_connection(
 ) -> dict[str, Any]:
     """测试券商连通性（真实调用 SDK；OpenD 未启动会明确报错）。
 
-    测试前自动保存表单值；trade_env 可临时覆盖（测试 REAL 环境无需先改配置）。
+    长桥仅测试临时表单，其余通道沿用原有保存逻辑。trade_env 可临时覆盖。
     """
     broker = _normalize_broker(broker)
     _audit("test", auth, broker=broker)
@@ -364,7 +364,9 @@ async def test_broker_connection(
         except LongbridgeError as exc:
             return {"success": False, "message": str(exc)}
         label = "模拟" if paper else "实盘"
-        return {"success": True, "message": f"已连接长桥{label}账户，总资产 {account['total_asset']:.2f} USD"}
+        total = account.get("total_asset")
+        amount = f"，总资产 {total:.2f} USD" if total is not None else ""
+        return {"success": True, "message": f"已连接长桥{label}账户{amount}"}
     if payload and payload.values:
         allowed = set(BROKER_FIELDS[broker])
         clean = {k: str(v).strip() for k, v in payload.values.items() if k in allowed and str(v).strip()}

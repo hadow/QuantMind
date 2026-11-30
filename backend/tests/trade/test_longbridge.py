@@ -1,6 +1,7 @@
 """长桥模拟/实盘隔离、委托身份、真实 PostgreSQL 成交对账的回归测试。"""
 
 import asyncio
+import json
 import os
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -41,6 +42,7 @@ from backend.services.trade_shared.portfolio.models import Portfolio
 from backend.services.trade_shared.redis_client import RedisClient
 from backend.services.trade_shared.trade_config import settings
 from backend.shared.stock_utils import StockCodeUtil
+from backend.tests._fake_redis import FakeRedisClient
 
 USER = "10000001"
 TENANT = "test"
@@ -73,7 +75,13 @@ def sdk_contexts(monkeypatch):
                         available_quantity=Decimal(1),
                         cost_price=Decimal(99),
                     ),
-                    Data(symbol="AAPL261218C00200000.US"),
+                    Data(
+                        symbol="AAPL261218C00200000.US",
+                        symbol_name="AAPL Call",
+                        quantity=Decimal(1),
+                        available_quantity=Decimal(1),
+                        cost_price=Decimal("2.50"),
+                    ),
                 ],
             )
         ]
@@ -91,6 +99,8 @@ def sdk_contexts(monkeypatch):
     ]
     trade.estimate_max_purchase_quantity.return_value = Data(cash_max_qty=Decimal(10))
     trade.submit_order.return_value = Data(order_id="12345")
+    trade.today_executions.return_value = []
+    trade.history_executions.return_value = []
     quotes.quote.return_value = [
         Data(
             symbol="AAPL.US",
@@ -109,6 +119,150 @@ def sdk_contexts(monkeypatch):
 
 def broker(**changes):
     return LongbridgeBroker(paper=True, values={**VALUES, **changes})
+
+
+def dashboard_request(
+    values, *, mode=None, user=USER, tenant=TENANT, admin=True, selected="longbridge"
+):
+    store = Data(
+        client=FakeRedisClient(
+            strings={
+                "broker:selected:US": selected,
+                **({"broker:config:longbridge": json.dumps(values)} if values else {}),
+            }
+        )
+    )
+    app = FastAPI()
+    app.include_router(longbridge_workspace.router, prefix="/api/v1")
+    app.dependency_overrides[get_redis] = lambda: store
+    app.dependency_overrides[get_auth_context] = lambda: AuthContext(
+        user, tenant, user, [], admin
+    )
+
+    async def get():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            return await client.get(
+                "/api/v1/broker-config/longbridge/dashboard",
+                params={"mode": mode} if mode else {},
+            )
+
+    return asyncio.run(get())
+
+
+def test_dashboard_reads_broker_fills_positions_and_indices(sdk_contexts):
+    trade, quotes, config = sdk_contexts
+    stamp = datetime(2026, 11, 25, 16, tzinfo=timezone.utc)
+
+    def fill(trade_id, symbol, hour, side):
+        return Data(
+            order_id="external",
+            trade_id=trade_id,
+            symbol=symbol,
+            trade_done_at=stamp.replace(hour=hour),
+            quantity=Decimal("0.5"),
+            price=Decimal("120.125"),
+            side=side,
+        )
+
+    latest = fill("2", "AAPL.US", 16, sdk.OrderSide.Buy)
+    trade.today_executions.return_value = [
+        latest,
+        fill("3", "700.HK", 17, sdk.OrderSide.Sell),
+    ]
+    trade.history_executions.return_value = [
+        latest,
+        fill("1", "BRK.B.US", 14, sdk.OrderSide.Unknown),
+    ]
+    quotes.quote.return_value = [
+        Data(
+            symbol=".SPX.US",
+            last_done=Decimal(110),
+            prev_close=Decimal(100),
+            timestamp=stamp,
+        )
+    ]
+    resp = dashboard_request(VALUES)
+    assert resp.status_code == 200
+    assert resp.headers["cache-control"] == "private, no-store"
+    data = resp.json()
+    assert data["mode"] == "SHADOW" and data["modes"] == ["SHADOW", "REAL"]
+    assert data["source"] == "longbridge" and not data["errors"]
+    assert data["account"]["total_asset"] == 1000
+    assert data["account"]["positions"]["AAPL261218C00200000.US"]["cost"] == 2.5
+    assert [f["trade_id"] for f in data["executions"]] == ["2", "1"]
+    assert (
+        data["executions"][0]["side"] == "buy" and data["executions"][1]["side"] is None
+    )
+    assert data["executions"][0]["quantity"] == 0.5
+    assert data["executions"][0]["executed_at"] == "2026-11-25T16:00:00Z"
+    indices = {i["symbol"]: i for i in data["indices"]}
+    assert indices["SPX.US"]["change_pct"] == pytest.approx(10)
+    assert indices["DJI.US"]["price"] is None
+    quotes.quote.assert_called_once_with([".DJI.US", ".IXIC.US", ".SPX.US", ".NDX.US"])
+    assert all(
+        c.args[2] == VALUES["paper_token"] for c in config.from_apikey.call_args_list
+    )
+    assert (
+        VALUES["paper_token"] not in resp.text and VALUES["live_token"] not in resp.text
+    )
+    trade.submit_order.assert_not_called()
+
+
+def test_live_only_dashboard_and_partial_data(sdk_contexts):
+    trade, quotes, config = sdk_contexts
+    trade.us_asset_overview.return_value = Data(
+        stock_list=[
+            Data(
+                full_symbol="BRK.B.US",
+                market="US",
+                symbol="BRK.B",
+                name="Berkshire",
+                quantity="2.5",
+                average_cost="420",
+                position_side="LONG",
+            ),
+        ],
+        option_list=[],
+    )
+    trade.us_cash_and_buy_power.return_value = Data(
+        margin_status=Data(nlv="", currency=""),
+        cash_list=[Data(currency="USD", total_amount="800", available_cash="750")],
+    )
+    trade.today_executions.return_value = []
+    trade.history_executions.side_effect = RuntimeError("private error details")
+    quotes.quote.side_effect = RuntimeError("quote entitlements")
+    values = {**VALUES, "paper_token": "", "region": "US"}
+    data = dashboard_request(values).json()
+    assert data["mode"] == "REAL" and data["modes"] == ["REAL"]
+    assert data["account"]["available_cash"] == 750
+    assert data["account"]["total_asset"] is None
+    assert data["account"]["positions"]["BRK.B.US"]["volume"] == 2.5
+    assert data["account"]["positions"]["BRK.B.US"]["available_volume"] is None
+    trade.stock_positions.assert_not_called()
+    trade.account_balance.assert_not_called()
+    trade.us_asset_overview.assert_called_once_with()
+    assert set(data["errors"]) == {"history", "indices"}
+    assert "private error details" not in str(data)
+    assert all(
+        c.args[2] == VALUES["live_token"] for c in config.from_apikey.call_args_list
+    )
+    trade.submit_order.assert_not_called()
+    assert dashboard_request(values, mode="SHADOW").status_code == 409
+
+
+def test_dashboard_permissions_and_local_accounts(sdk_contexts):
+    _, _, config = sdk_contexts
+    for wrong_identity in ({"admin": False}, {"user": "other"}, {"tenant": "other"}):
+        assert dashboard_request(VALUES, **wrong_identity).status_code == 403
+    for values, selected in [
+        (None, "longbridge"),
+        (VALUES, "tiger"),
+        ({**VALUES, "app_key": ""}, "longbridge"),
+    ]:
+        assert dashboard_request(values, selected=selected).json()["source"] == "local"
+    config.from_apikey.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -374,6 +528,8 @@ def test_paper_order_http_and_reconciliation(sdk_contexts, monkeypatch):
                 assert not (await client.get("broker-config/longbridge")).json()[
                     "fields"
                 ]["paper_token_configured"]
+                home_path = "broker-config/longbridge/dashboard"
+                assert (await client.get(home_path)).json()["source"] == "local"
                 result = await client.put(
                     "broker-config/longbridge", json={"values": config}
                 )
@@ -385,6 +541,9 @@ def test_paper_order_http_and_reconciliation(sdk_contexts, monkeypatch):
                 await client.put(
                     "broker-config/selected/US", json={"broker": "longbridge"}
                 )
+                home = (await client.get(home_path)).json()
+                assert home["source"] == "longbridge" and home["mode"] == "SHADOW"
+                assert home["account"]["available_cash"] == 750 and not home["errors"]
                 screen = (await client.get("broker-config/longbridge/workspace")).json()
                 assert screen["account"]["available_cash"] == 750
                 snapshot = (

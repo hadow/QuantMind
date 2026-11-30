@@ -6,21 +6,19 @@ import { selectCurrentMarket } from '../../store/slices/uiSlice';
 
 type WeatherType = 'sunny' | 'cloudy' | 'gloomy';
 
-export const MarketWeatherBackground: React.FC = () => {
+export const MarketWeatherBackground: React.FC<{ indexChanges?: number[] }> = ({ indexChanges }) => {
   const currentMarket = useAppSelector(selectCurrentMarket);
-  const { data } = useMarketData({ refreshInterval: 15000, market: currentMarket });
+  const { data } = useMarketData({ refreshInterval: 15000, market: currentMarket, enabled: indexChanges === undefined });
 
   const weatherType = useMemo<WeatherType>(() => {
-    if (!data || !data.indices || data.indices.length === 0) return 'cloudy';
-
-    const mainIndices = data.indices.slice(0, 6);
-    const upCount = mainIndices.filter(idx => idx.changePercent > 0).length;
-    const downCount = mainIndices.filter(idx => idx.changePercent < 0).length;
+    const changes = indexChanges ?? data?.indices?.slice(0, 6).map(idx => idx.changePercent) ?? [];
+    const upCount = changes.filter(change => change > 0).length;
+    const downCount = changes.filter(change => change < 0).length;
 
     if (upCount >= 4) return 'sunny';
     if (downCount >= 4) return 'gloomy';
     return 'cloudy';
-  }, [data]);
+  }, [data, indexChanges]);
 
   const colors = {
     sunny: {

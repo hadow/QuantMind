@@ -13,10 +13,10 @@ interface Order {
   order_id: string; exchange_order_id: string | null; symbol: string; side: Side; status: string; quantity: number;
   filled_quantity: number; average_price: number | null; remarks: string | null;
 }
-interface Position { name: string; volume: number; available_volume: number; cost: number | null }
+interface Position { name: string; volume: number; available_volume: number | null; cost: number | null }
 interface Quote { symbol: string; last_price: number; pre_close: number; as_of: string }
 interface Workspace {
-  account: { total_asset: number; available_cash: number; positions: Record<string, Position> } | null;
+  account: { total_asset: number | null; available_cash: number | null; positions: Record<string, Position> } | null;
   account_error: string | null; live_enabled: boolean; selected: boolean;
   portfolios: { id: number; name: string }[]; signals: Signal[]; orders: Order[];
 }
@@ -158,13 +158,13 @@ export function LongbridgeTradingPanel({ revision }: { revision: number }) {
       <Alert type="info" message="当前仅可查询实盘账户。实盘下单需服务端启用 ENABLE_REAL_TRADING。" />}
     {workspace?.account && <>
       <div className="flex flex-wrap gap-6">
-        <span>{env}账户总资产 <b>{usd.format(workspace.account.total_asset)}</b></span>
-        <span>美元可用现金 <b>{usd.format(workspace.account.available_cash)}</b></span>
+        <span>{env}账户总资产 <b>{workspace.account.total_asset == null ? '—' : usd.format(workspace.account.total_asset)}</b></span>
+        <span>美元可用现金 <b>{workspace.account.available_cash == null ? '—' : usd.format(workspace.account.available_cash)}</b></span>
       </div>
       <Table size="small" rowKey="symbol" pagination={false} locale={{ emptyText: '暂无美股持仓' }}
         dataSource={Object.entries(workspace.account.positions).map(([s, p]) => ({ symbol: s, ...p }))}
         columns={[{ title: '持仓', dataIndex: 'symbol' }, { title: '名称', dataIndex: 'name' },
-          { title: '股数', dataIndex: 'volume' }, { title: '可卖', dataIndex: 'available_volume' },
+          { title: '股数', dataIndex: 'volume' }, { title: '可卖', dataIndex: 'available_volume', render: value => value ?? '—' },
           { title: '成本价', render: (_, p) => p.cost == null ? '—' : usd.format(p.cost) }]} />
     </>}
     <div className="flex items-center justify-between">

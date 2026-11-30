@@ -27,6 +27,16 @@ class SubmissionUnknown(LongbridgeError):
     """柜台可能已接单，只能按本地订单 UUID 查询。"""
 
 
+def us_account_symbol(code: str, *, include_contracts: bool) -> str | None:
+    symbol = StockCodeUtil.normalize(code)
+    if not symbol.endswith(".US"):
+        return None
+    try:
+        return StockCodeUtil.to_us_suffix(symbol)
+    except ValueError:
+        return symbol if include_contracts else None
+
+
 def _token_channel(token: str) -> str:
     # 官方终端用 JWT sub.account_channel 区分空仓账户。签名校验由长桥服务端完成。
     try:
@@ -53,6 +63,7 @@ class LongbridgeBroker(BaseBroker):
         self.redis = redis
         self.paper = paper
         self._values = values
+        self._us_read_trade = None
 
     @cached_property
     def values(self) -> dict[str, str]:
@@ -122,6 +133,15 @@ class LongbridgeBroker(BaseBroker):
 
         return QuoteContext(self._config)
 
+    @property
+    def account_trade(self):
+        """美国实体的成交查询使用本次账户读取已经验证的上下文。"""
+        if self.values.get("region") != "US":
+            return self.trade
+        if self._us_read_trade is None:
+            raise LongbridgeError("未能验证长桥美国账户")
+        return self._us_read_trade
+
     async def read(self, fn, *args):
         try:
             return await asyncio.to_thread(fn, *args)
@@ -130,7 +150,9 @@ class LongbridgeBroker(BaseBroker):
         except Exception as exc:
             raise LongbridgeError(_sdk_error(exc)) from None
 
-    def _account(self) -> dict[str, Any]:
+    def _account(self, include_all_us: bool = False) -> dict[str, Any]:
+        if self.values.get("region") == "US":
+            return self._us_account(include_all_us)
         balances = self.trade.account_balance("USD")
         balance = next((b for b in balances if b.currency == "USD"), None)
         if balance is None:
@@ -138,12 +160,8 @@ class LongbridgeBroker(BaseBroker):
         positions = {}
         for channel in self.trade.stock_positions().channels:
             for row in channel.positions:
-                if not row.symbol.endswith(".US"):
-                    continue
-                try:
-                    symbol = StockCodeUtil.to_us_suffix(row.symbol)
-                except ValueError:
-                    # 同一美股账户可能还持有期权等本交易面板不支持的合约。
+                symbol = us_account_symbol(row.symbol, include_contracts=include_all_us)
+                if not symbol:
                     continue
                 pos = positions.setdefault(
                     symbol,
@@ -172,9 +190,72 @@ class LongbridgeBroker(BaseBroker):
             "positions": positions,
         }
 
-    async def query_account(self, user_id: str, tenant_id: str = "default") -> dict:
+    def _us_account(self, include_all_us: bool) -> dict[str, Any]:
+        from longbridge.openapi import TradeContext
+
+        if (
+            self.paper
+            or _token_channel(self.values.get("live_token", "")) == "lb_papertrading"
+        ):
+            raise LongbridgeError("长桥美国实体没有模拟账户")
+        ctx = self._us_read_trade or TradeContext(self._config)
+        self._us_read_trade = None
+        overview = ctx.us_asset_overview()
+        self._us_read_trade = ctx
+        balances = ctx.us_cash_and_buy_power("USD")
+        cash = next((c for c in balances.cash_list if c.currency == "USD"), None)
+        margin = balances.margin_status
+        rows = [
+            {
+                key: getattr(stock, key)
+                for key in (
+                    "full_symbol",
+                    "market",
+                    "symbol",
+                    "name",
+                    "quantity",
+                    "average_cost",
+                    "position_side",
+                )
+            }
+            for stock in overview.stock_list
+        ]
+        if include_all_us:
+            rows.extend(row for row in overview.option_list if isinstance(row, dict))
+        positions = {}
+        for row in rows:
+            raw = row.get("full_symbol") or row.get("symbol") or ""
+            if raw and row.get("market") == "US" and not raw.endswith(".US"):
+                raw = f"{raw}.US"
+            symbol = us_account_symbol(raw, include_contracts=include_all_us)
+            if symbol and row.get("quantity") not in (None, ""):
+                cost = row.get("average_cost")
+                volume = float(row["quantity"])
+                positions[symbol] = {
+                    "name": row.get("name") or symbol,
+                    "volume": -abs(volume)
+                    if row.get("position_side") == "SHORT"
+                    else volume,
+                    "available_volume": None,
+                    "cost": float(cost) if cost not in (None, "") else None,
+                }
+        return {
+            "currency": "USD",
+            "total_asset": float(margin.nlv)
+            if margin.currency == "USD" and margin.nlv
+            else None,
+            "cash": float(cash.total_amount) if cash and cash.total_amount else None,
+            "available_cash": float(cash.available_cash)
+            if cash and cash.available_cash
+            else None,
+            "positions": positions,
+        }
+
+    async def query_account(
+        self, user_id: str, tenant_id: str = "default", *, include_all_us: bool = False
+    ) -> dict:
         self.verify_owner(user_id, tenant_id)
-        return await self.read(self._account)
+        return await self.read(self._account, include_all_us)
 
     async def query_quote(self, symbol: str) -> dict:
         canonical = StockCodeUtil.to_us_suffix(symbol)

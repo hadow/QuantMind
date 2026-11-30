@@ -3,7 +3,6 @@ import { useSelector } from 'react-redux';
 import { selectCurrentTab } from '../../store/slices/aiStrategySlice';
 import { ModuleGrid } from './ModuleGrid';
 import { NewBacktestCenterPage } from '../../pages/NewBacktestCenterPage';
-import { MarketWeatherBackground } from './MarketWeatherBackground';
 import { RouteFallback } from '../common/UnifiedLoading';
 
 const UserCenterPage = React.lazy(() => import('../../features/user-center/pages/UserCenterPage'));
@@ -57,11 +56,8 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ modules, onLay
     }
   };
 
-  const showWeatherBackground = activeTab === 'dashboard';
-
   return (
     <div className="dashboard-layout w-full h-full p-0 relative z-0">
-      {showWeatherBackground && <MarketWeatherBackground />}
       <div className="relative z-10 h-full w-full">{renderContent()}</div>
     </div>
   );

@@ -38,9 +38,10 @@ interface RotateSecretInfo {
 interface SettingsCenterProps {
   userId: string;
   isActive: boolean;
+  openBrokerSettings?: boolean;
 }
 
-const SettingsCenter: React.FC<SettingsCenterProps> = ({ userId, isActive }) => {
+const SettingsCenter: React.FC<SettingsCenterProps> = ({ userId, isActive, openBrokerSettings }) => {
   const currentMarket = useAppSelector(selectCurrentMarket);
   const apiGatewayBase = SERVICE_URLS.API_GATEWAY.replace(/\/+$/, '');
   const authHeader = () => ({
@@ -57,7 +58,7 @@ const SettingsCenter: React.FC<SettingsCenterProps> = ({ userId, isActive }) => 
 
   const isAdmin = useAppSelector(state => Boolean(state.auth.user?.is_admin));
   const [activeTab, setActiveTab] = useState<'credentials' | 'brokers' | 'mirror'>(
-    currentMarket === 'US' && isAdmin ? 'brokers' : 'credentials'
+    openBrokerSettings || (currentMarket === 'US' && isAdmin) ? 'brokers' : 'credentials'
   );
   const brokerConfigRef = useRef<HTMLDivElement>(null);
   const [brokerRevision, setBrokerRevision] = useState(0);

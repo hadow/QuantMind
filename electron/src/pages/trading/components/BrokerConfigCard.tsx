@@ -342,6 +342,8 @@ export const BrokerConfigCard: React.FC<BrokerConfigCardProps> = ({ market, revi
               type={testResult.ok ? 'success' : 'error'}
               showIcon
               message={testResult.message}
+              description={selected === 'longbridge' && testResult.ok
+                ? '美股首页读取已保存的凭证。首次配置或更换 Token 后，请点击「保存配置」。' : undefined}
               className="!text-xs"
             />
           )}

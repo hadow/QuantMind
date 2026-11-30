@@ -1,11 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { HeaderBar } from './HeaderBar';
+import { MarketWeatherBackground } from './MarketWeatherBackground';
 import { MarketOverviewCard } from '../modules/MarketOverviewCard';
 import { FundOverviewCard } from '../modules/FundOverviewCard';
 import { TradeRecordsCard } from '../modules/TradeRecordsCard';
 import { StrategyMonitorCard } from '../modules/StrategyMonitorCard';
 import IntelligenceChartsCard from '../modules/IntelligenceChartsCard';
 import { NotificationQuickCard } from '../modules/NotificationQuickCard';
+import { isBrokerCard, LongbridgeDashboardCard, LongbridgeSourceBar, useLongbridgeDashboard } from '../modules/LongbridgeDashboard';
 import { AnimatePresence, motion } from 'framer-motion';
 import { useAppSelector } from '../../store';
 import { selectCurrentMarket } from '../../store/slices/uiSlice';
@@ -29,6 +31,11 @@ export const ModuleGrid: React.FC<ModuleGridProps> = ({ modules, onLayoutChange 
   const [notificationExpanded, setNotificationExpanded] = useState(false);
   const hasAnyExpanded = strategyExpanded || notificationExpanded;
   const currentMarket = useAppSelector(selectCurrentMarket);
+  const isUS = currentMarket === 'US';
+  const broker = useLongbridgeDashboard(isUS);
+  const useBroker = isUS && broker.data?.source !== 'local';
+  const indexChanges = broker.data?.source === 'longbridge'
+    ? broker.data.indices.flatMap(index => index.change_pct ?? []) : [];
 
   useEffect(() => {
     if (!hasAnyExpanded) {
@@ -53,6 +60,9 @@ export const ModuleGrid: React.FC<ModuleGridProps> = ({ modules, onLayoutChange 
   }, [hasAnyExpanded]);
 
   const renderModule = (moduleId: string) => {
+    if (useBroker && isBrokerCard(moduleId)) {
+      return <LongbridgeDashboardCard kind={moduleId} state={broker} />;
+    }
     if (moduleId === 'strategy') {
       return (
         <StrategyMonitorCard
@@ -75,10 +85,12 @@ export const ModuleGrid: React.FC<ModuleGridProps> = ({ modules, onLayoutChange 
     return Component ? <Component /> : null;
   };
 
-  return (
-    <div className="w-full h-full relative overflow-hidden flex flex-col">
+  return <>
+    <MarketWeatherBackground indexChanges={useBroker ? indexChanges : undefined} />
+    <div className="w-full h-full relative z-10 overflow-hidden flex flex-col">
       {/* 顶部标题栏 */}
       <HeaderBar />
+      {isUS && <LongbridgeSourceBar state={broker} />}
 
       <div
         className="grid gap-5 px-6 pb-20 flex-1 min-h-0"
@@ -148,5 +160,5 @@ export const ModuleGrid: React.FC<ModuleGridProps> = ({ modules, onLayoutChange 
         )}
       </AnimatePresence>
     </div>
-  );
+  </>;
 };
