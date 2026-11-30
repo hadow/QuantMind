@@ -9,9 +9,11 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from backend.services.trade_shared.deps import AuthContext, get_auth_context, get_db, get_redis
-from backend.services.trade_shared.models.order import OrderStatus, TradingMode
+from backend.services.trade_shared.models.order import Order, OrderStatus, TradingMode
 from backend.services.trade_shared.redis_client import RedisClient
 from backend.services.trade_shared.schemas.order import (
     OrderCancelRequest,
@@ -22,6 +24,7 @@ from backend.services.trade_shared.schemas.order import (
 )
 from backend.services.trade_shared.services.order_service import OrderService
 from backend.services.live_trading.services.trading_engine import TradingEngine
+from backend.services.trade.services.longbridge_broker import LongbridgeBroker, LongbridgeError
 
 logger = logging.getLogger(__name__)
 
@@ -55,13 +58,41 @@ async def create_order(
         trading_engine = TradingEngine(db, redis)
 
         # Create order
-        order = await order_service.create_order(user_id, auth.tenant_id, order_data)
+        try:
+            order = await order_service.create_order(user_id, auth.tenant_id, order_data)
+        except LongbridgeError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except IntegrityError as exc:
+            await db.rollback()
+            if not order_data.client_order_id:
+                raise
+            existing = await db.scalar(select(Order).where(
+                Order.client_order_id == order_data.client_order_id, Order.broker == "longbridge",
+                Order.tenant_id == auth.tenant_id, Order.user_id == user_id,
+            ))
+            from backend.shared.stock_utils import StockCodeUtil
+
+            if existing is not None and all((
+                existing.symbol == StockCodeUtil.to_us_suffix(order_data.symbol),
+                existing.trading_mode == order_data.trading_mode, existing.side == order_data.side,
+                existing.quantity == order_data.quantity, existing.price == order_data.price,
+                existing.order_type == order_data.order_type, existing.portfolio_id == order_data.portfolio_id,
+                existing.position_side == order_data.position_side, existing.is_margin_trade == order_data.is_margin_trade,
+                existing.trade_action == order_service._resolve_trade_action(order_data),
+                existing.stop_price == order_data.stop_price, existing.strategy_id == order_data.strategy_id,
+            )):
+                return existing
+            raise HTTPException(409, "委托请求编号已被占用") from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
 
         # Check risk
         risk_check = await trading_engine.check_order_risk(user_id, order)
         if not risk_check["passed"]:
             # Reject order
-            await order_service.cancel_order(order.order_id, reason=f"Risk check failed: {risk_check['violations']}")
+            await order_service.transition_order_status(
+                order, OrderStatus.REJECTED, remarks=f"Risk check failed: {risk_check['violations']}"
+            )
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={
@@ -167,10 +198,26 @@ async def cancel_order(
                 detail=f"Order is already in terminal state: {existing.status.value}",
             )
 
-        # 向 Broker 发出撤单指令（fire-and-forget，失败不阻止本地状态更新）
+        engine = TradingEngine(db, redis)
+        broker = engine.broker_for_order(existing)
+        if isinstance(broker, LongbridgeBroker):
+            if existing.broker != "longbridge":
+                raise HTTPException(409, "此存量委托的原券商未知，请在原券商核对")
+            if existing.status == OrderStatus.PENDING:
+                # 锁内复查，正与提交并发的撤单不能提前把已送柜台的委托标记为已撤。
+                await db.refresh(existing, with_for_update=True)
+                if existing.status == OrderStatus.PENDING:
+                    return await order_service.transition_order_status(existing, OrderStatus.CANCELLED)
+            try:
+                await broker.cancel_order(
+                    existing.exchange_order_id, user_id=user_id,
+                    tenant_id=auth.tenant_id, client_order_id=str(existing.order_id),
+                )
+            except LongbridgeError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            return existing  # 回报到达后再更新状态，撤单途中仍可能成交
+
         try:
-            engine = TradingEngine(db, redis)
-            broker = engine._get_broker(existing.trading_mode, existing.symbol)
             exchange_order_id = str(existing.exchange_order_id or "").strip()
             await broker.cancel_order(
                 exchange_order_id or str(existing.order_id),

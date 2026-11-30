@@ -54,7 +54,7 @@ class TradeResponse(BaseModel):
             shanghai_tz = timezone(timedelta(hours=8))
             aware_value = value.replace(tzinfo=shanghai_tz)
 
-        return aware_value.astimezone(timezone.utc).isoformat()
+        return aware_value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 class TradeListQuery(BaseModel):

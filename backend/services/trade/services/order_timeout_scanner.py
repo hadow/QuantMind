@@ -14,13 +14,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 from sqlalchemy import and_, or_, select
 
 from backend.services.trade_shared.models.enums import OrderStatus
 from backend.services.trade_shared.models.order import Order, TradingMode
 from backend.shared.database_manager_v2 import get_session
+from backend.shared.utc_datetime import utc_now
 from backend.shared.notification_publisher import publish_notification_async
 from backend.shared.symbol_market import market_of_symbol
 
@@ -36,7 +37,7 @@ _BRIDGE_ACK_TIMEOUT_MARKER = "[BRIDGE_ACK_TIMEOUT_PENDING_REVIEW]"
 
 async def _scan_once() -> int:
     """扫描一次，返回本次过期的订单数量。"""
-    cutoff = datetime.now() - timedelta(minutes=_TIMEOUT_MINUTES)
+    cutoff = utc_now() - timedelta(minutes=_TIMEOUT_MINUTES)
     expired_count = 0
 
     async with get_session() as db:
@@ -46,6 +47,7 @@ async def _scan_once() -> int:
                 and_(
                     Order.status == OrderStatus.SUBMITTED,
                     Order.trading_mode == TradingMode.REAL,
+                    Order.broker.is_distinct_from("longbridge"),
                     Order.submitted_at <= cutoff,
                     # 通达信桥委托由桥每 30s 同步真实状态（已报/部成/已成/废单），
                     # 桥才是权威来源，本地超时启发式不得越权覆盖
@@ -112,7 +114,7 @@ async def _scan_bridge_ack_timeout_once() -> int:
     if _BRIDGE_ACK_TIMEOUT_SECONDS <= 0:
         return 0
 
-    cutoff = datetime.now() - timedelta(seconds=_BRIDGE_ACK_TIMEOUT_SECONDS)
+    cutoff = utc_now() - timedelta(seconds=_BRIDGE_ACK_TIMEOUT_SECONDS)
     flagged_count = 0
 
     async with get_session() as db:
@@ -122,6 +124,7 @@ async def _scan_bridge_ack_timeout_once() -> int:
                 and_(
                     Order.status == OrderStatus.SUBMITTED,
                     Order.trading_mode == TradingMode.REAL,
+                    Order.broker.is_distinct_from("longbridge"),
                     Order.submitted_at <= cutoff,
                     Order.exchange_order_id.is_(None),
                     Order.remarks.is_not(None),
@@ -189,7 +192,7 @@ async def run_order_timeout_scanner() -> None:
         _BRIDGE_ACK_TIMEOUT_SECONDS,
         _BRIDGE_ACK_SCAN_INTERVAL,
     )
-    next_long_scan = datetime.now()
+    next_long_scan = utc_now()
     while True:
         await asyncio.sleep(max(1, _BRIDGE_ACK_SCAN_INTERVAL))
         try:
@@ -197,7 +200,7 @@ async def run_order_timeout_scanner() -> None:
             if bridge_count:
                 logger.info("Order timeout scanner: flagged %d bridge-timeout order(s) for review", bridge_count)
 
-            now = datetime.now()
+            now = utc_now()
             if now >= next_long_scan:
                 count = await _scan_once()
                 if count:

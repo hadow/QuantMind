@@ -4,7 +4,7 @@ Trade Service - Trade (execution) management business logic
 
 import logging
 import json
-from datetime import datetime, timezone
+from datetime import datetime
 from decimal import Decimal
 from typing import List, Optional
 from uuid import UUID
@@ -18,6 +18,8 @@ from backend.services.trade_shared.redis_client import RedisClient
 from backend.services.trade_shared.schemas.trade import TradeListQuery
 from backend.services.trade.services.remote_service import remote_service
 from backend.services.trade_shared.trade_config import settings
+
+from backend.shared.utc_datetime import as_utc, utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -46,12 +48,7 @@ class TradeService:
 
     @staticmethod
     def _normalize_query_datetime(value: datetime | None) -> datetime | None:
-        """Convert timezone-aware datetime to naive UTC for TIMESTAMP WITHOUT TIME ZONE columns."""
-        if value is None:
-            return None
-        if value.tzinfo is None:
-            return value
-        return value.astimezone(timezone.utc).replace(tzinfo=None)
+        return as_utc(value) if value is not None else None
 
     async def list_trades(self, query: TradeListQuery) -> list[Trade]:
         """List trades with aggressive Redis caching (merged filters)"""
@@ -93,9 +90,7 @@ class TradeService:
         if query.symbol:
             from backend.shared.stock_utils import StockCodeUtil
 
-            _sfx = StockCodeUtil.normalize(query.symbol)
-            _pfx = StockCodeUtil.to_prefix(query.symbol)
-            filters.append(Trade.symbol.in_([v for v in dict.fromkeys([_sfx, _pfx]) if v]))
+            filters.append(Trade.symbol.in_(StockCodeUtil.trading_aliases(query.symbol)))
         if getattr(query, "side", None):
             filters.append(Trade.side == query.side)
         if query.trading_mode:
@@ -160,7 +155,7 @@ class TradeService:
             stamp_duty=stamp_duty,
             transfer_fee=transfer_fee,
             total_fee=total_fee,
-            executed_at=datetime.now(),
+            executed_at=utc_now(),
         )
 
         # Optimistic Locking check for Order updates
@@ -203,6 +198,8 @@ class TradeService:
         # Immediate Position Sync
         try:
             from backend.services.trade_shared.portfolio.services.position_service import PositionService
+            from backend.services.trade_shared.portfolio.schemas import TradeSync
+
             sync_data = TradeSync(
                 portfolio_id=trade.portfolio_id,
                 symbol=trade.symbol,

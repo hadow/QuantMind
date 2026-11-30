@@ -12,8 +12,10 @@ import logging
 import os
 import uuid
 from typing import Any, Optional
+from zoneinfo import ZoneInfo
 
 from backend.shared.database_manager_v2 import get_session
+from backend.shared.utc_datetime import as_utc
 
 logger = logging.getLogger(__name__)
 
@@ -377,6 +379,7 @@ class TdxPushService:
                     await db.execute(
                         select(Order.exchange_order_id, Order.order_id).where(
                             Order.exchange_order_id.is_not(None),
+                            Order.broker.is_distinct_from("longbridge"),
                             Order.tenant_id == tenant_id,
                             Order.user_id == str(user_id),
                         )
@@ -395,6 +398,7 @@ class TdxPushService:
                     return OrderStatus.REJECTED
                 return OrderStatus.SUBMITTED
 
+            shanghai_now = as_utc(now).astimezone(ZoneInfo("Asia/Shanghai"))
             for o in orders:
                 exchange_id = str(o.get("order_id") or "").strip()
                 if not exchange_id:
@@ -409,10 +413,10 @@ class TdxPushService:
                 order_status = _map_bridge_status(status)
 
                 time_hhmm = str(o.get("time") or "").strip()
-                submitted_at = now
+                submitted_at = shanghai_now
                 if len(time_hhmm) >= 4:
                     try:
-                        submitted_at = now.replace(
+                        submitted_at = shanghai_now.replace(
                             hour=int(time_hhmm[:2]),
                             minute=int(time_hhmm[2:4]),
                             second=0,

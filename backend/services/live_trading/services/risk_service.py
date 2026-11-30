@@ -381,6 +381,9 @@ class RiskService:
             # 卖出额外含印花税 0.1% + 过户费 0.001%，此处仅针对 buy 方向做买入佣金估算
             commission_rate = float(getattr(settings, "COMMISSION_RATE_BUY", 0.0003))
             estimated_commission = max(order.order_value * commission_rate, 5.0)
+            if getattr(order, "broker", None) == "longbridge":
+                # 提交时用长桥的现金可交易数量复核，美元委托无需 A 股最低五元估费。
+                estimated_commission = 0.0
             required_amount = order.order_value + estimated_commission
             if required_amount > available_cash:
                 violations.append(

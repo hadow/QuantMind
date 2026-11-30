@@ -781,15 +781,15 @@ CREATE INDEX IF NOT EXISTS idx_us_user_id ON user_strategies (user_id);
 -- ========================
 DO $$ BEGIN
     -- Create enums if they don't exist
-    -- NOTE: values must match backend/services/trade/models/enums.py（小写）
+    -- 与 backend/services/trade_shared/models/enums.py 的实际存储值一致
     IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'orderside') THEN
         CREATE TYPE orderside AS ENUM ('buy', 'sell');
     END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'tradeaction') THEN
-        CREATE TYPE tradeaction AS ENUM ('buy_to_open', 'sell_to_close', 'sell_to_open', 'buy_to_close');
+        CREATE TYPE tradeaction AS ENUM ('OPEN', 'CLOSE', 'OPEN_REVERSE', 'CLOSE_REVERSE');
     END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'positionside') THEN
-        CREATE TYPE positionside AS ENUM ('long', 'short');
+        CREATE TYPE positionside AS ENUM ('LONG', 'SHORT');
     END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'ordertype') THEN
         CREATE TYPE ordertype AS ENUM ('market', 'limit', 'stop', 'stop_limit');
@@ -829,12 +829,13 @@ CREATE TABLE IF NOT EXISTS orders (
     order_value     FLOAT NOT NULL DEFAULT 0,
     filled_value    FLOAT NOT NULL DEFAULT 0,
     commission      FLOAT NOT NULL DEFAULT 0,
-    submitted_at    TIMESTAMP,
-    filled_at       TIMESTAMP,
-    cancelled_at    TIMESTAMP,
-    expired_at      TIMESTAMP,
+    submitted_at    TIMESTAMPTZ,
+    filled_at       TIMESTAMPTZ,
+    cancelled_at    TIMESTAMPTZ,
+    expired_at      TIMESTAMPTZ,
     client_order_id VARCHAR(100) UNIQUE,
     exchange_order_id VARCHAR(100),
+    broker          VARCHAR(32),
     remarks         VARCHAR(500),
     version         INTEGER NOT NULL DEFAULT 1,
     created_at      TIMESTAMP NOT NULL DEFAULT NOW(),
@@ -865,7 +866,7 @@ CREATE TABLE IF NOT EXISTS trades (
     stamp_duty      FLOAT NOT NULL DEFAULT 0,
     transfer_fee    FLOAT NOT NULL DEFAULT 0,
     total_fee       FLOAT NOT NULL DEFAULT 0,
-    executed_at     TIMESTAMP NOT NULL,
+    executed_at     TIMESTAMPTZ NOT NULL,
     exchange_trade_id VARCHAR(100),
     exchange_name   VARCHAR(50),
     remarks         VARCHAR(500),
@@ -2568,6 +2569,62 @@ BEGIN
             || quote_ident(rec.column_name)
             || ' AT TIME ZONE ' || quote_literal('UTC');
         RAISE NOTICE 'merge 66.5 converted timestamp column to timestamptz';
+    END LOOP;
+END $$;
+
+-- 实盘委托按原券商撤单及对账。老记录没有路由标识。
+-- 部分旧 db_init 用小写建了这两种枚举，原地改名也会修正已有记录的读写口径。
+DO $$
+DECLARE
+    rec RECORD;
+    target_table TEXT;
+    target_column TEXT;
+BEGIN
+    FOR rec IN SELECT * FROM (VALUES
+        ('tradeaction', 'buy_to_open', 'OPEN'),
+        ('tradeaction', 'sell_to_close', 'CLOSE'),
+        ('tradeaction', 'sell_to_open', 'OPEN_REVERSE'),
+        ('tradeaction', 'buy_to_close', 'CLOSE_REVERSE'),
+        ('positionside', 'long', 'LONG'),
+        ('positionside', 'short', 'SHORT')
+    ) AS labels(enum_name, old_label, new_label)
+    LOOP
+        IF EXISTS (SELECT 1 FROM pg_enum WHERE enumtypid = to_regtype(rec.enum_name)
+                   AND enumlabel = rec.old_label) THEN
+            IF EXISTS (SELECT 1 FROM pg_enum WHERE enumtypid = to_regtype(rec.enum_name)
+                       AND enumlabel = rec.new_label) THEN
+                -- 已补过大写标签的库只需归一化存量记录。
+                target_column := CASE rec.enum_name WHEN 'tradeaction' THEN 'trade_action' ELSE 'position_side' END;
+                FOREACH target_table IN ARRAY ARRAY['orders', 'trades'] LOOP
+                    EXECUTE format('UPDATE %I SET %I = %L WHERE %I = %L',
+                                   target_table, target_column, rec.new_label, target_column, rec.old_label);
+                END LOOP;
+            ELSE
+                EXECUTE format('ALTER TYPE %I RENAME VALUE %L TO %L',
+                               rec.enum_name, rec.old_label, rec.new_label);
+            END IF;
+        END IF;
+    END LOOP;
+END $$;
+
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS broker VARCHAR(32);
+CREATE INDEX IF NOT EXISTS idx_orders_longbridge_open ON orders (id)
+    WHERE broker = 'longbridge' AND status IN ('submitted', 'partially_filled');
+
+-- 实盘旧 API 将无时区时间按上海墙钟展示。迁移保留这些记录的显示时刻。
+DO $$
+DECLARE
+    rec RECORD;
+BEGIN
+    FOR rec IN
+        SELECT table_name, column_name FROM information_schema.columns
+        WHERE table_schema = 'public' AND data_type = 'timestamp without time zone'
+          AND ((table_name = 'orders' AND column_name IN
+                ('submitted_at', 'filled_at', 'cancelled_at', 'expired_at'))
+               OR (table_name = 'trades' AND column_name = 'executed_at'))
+    LOOP
+        EXECUTE format('ALTER TABLE %I ALTER COLUMN %I TYPE timestamptz USING %I AT TIME ZONE %L',
+                       rec.table_name, rec.column_name, rec.column_name, 'Asia/Shanghai');
     END LOOP;
 END $$;
 

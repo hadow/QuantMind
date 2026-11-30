@@ -305,11 +305,22 @@ class LocalMarketData:
         bars = self._load_date_cached(trade_date)
         if symbols is None:
             return bars
-        wanted = {StockCodeUtil.to_suffix(s) for s in symbols}
-        return {sym: bar for sym, bar in bars.items() if sym in wanted}
+        wanted = dict.fromkeys(StockCodeUtil.to_suffix(s) for s in symbols)
+        if self.market is not Market.US:
+            return {sym: bar for sym, bar in bars.items() if sym in wanted}
+        return {sym: bar for sym in wanted if (bar := self._find_bar(bars, sym)) is not None}
 
     def get_bar(self, symbol: str, trade_date: date) -> DailyBar | None:
-        return self._load_date_cached(trade_date).get(StockCodeUtil.to_suffix(symbol))
+        return self._find_bar(self._load_date_cached(trade_date), StockCodeUtil.to_suffix(symbol))
+
+    def _find_bar(self, bars: dict[str, DailyBar], symbol: str) -> DailyBar | None:
+        if symbol in bars or self.market is not Market.US:
+            return bars.get(symbol)
+        # 美股历史 parquet 使用裸 ticker，新信号使用 .US。
+        for alias in StockCodeUtil.trading_aliases(symbol):
+            if alias in bars:
+                return bars[alias]
+        return None
 
     def latest_trade_date(self, on_or_before: date | None = None) -> date | None:
         """最近一个有行情数据的交易日。"""

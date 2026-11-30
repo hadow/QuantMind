@@ -11,6 +11,8 @@
 from __future__ import annotations
 
 import pytest
+import json
+from types import SimpleNamespace
 
 from backend.services.engine.inference.script_runner import InferenceScriptRunner
 
@@ -52,6 +54,21 @@ class TestNormalizeSignalSymbols:
 
     def test_empty_signals(self):
         assert _runner._normalize_signal_symbols([]) == ([], [])
+
+    def test_us_signals_keep_ticker_class_and_confidence(self, tmp_path):
+        from backend.shared.stock_pool.filters import filter_signals_by_pool
+
+        path = tmp_path / "signals.json"
+        path.write_text(json.dumps([
+            {"symbol": "BRK-B", "score": 0.9, "confidence": 0.8, "consensus": 6},
+            {"symbol": "BJ", "score": 0},
+            {"symbol": "SHOP", "score": -0.9},
+        ]))
+        signals = _runner._parse_signals(str(path), market="US")
+        assert [s["symbol"] for s in signals] == ["BRK.B.US", "BJ.US", "SHOP.US"]
+        assert signals[0]["confidence"] == 0.8 and signals[0]["consensus"] == 6
+        pool = SimpleNamespace(market="US", api_symbols=["brk.b", "shop"])
+        assert filter_signals_by_pool(signals, pool).kept == [signals[0], signals[2]]
 
     def test_mixed_formats_in_one_run(self):
         # Arrange: 同一 run 混用多种格式(前缀/后缀/纯数字)

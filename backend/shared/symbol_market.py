@@ -21,7 +21,7 @@ _CN_SUFFIX_RE = re.compile(r"^\d{6}\.(SH|SZ|BJ)$", re.IGNORECASE)
 _CN_NUMERIC_RE = re.compile(r"^\d{6}$")
 _FUTURES_RE = re.compile(r"\.(CN|FUT)$", re.IGNORECASE)
 _CRYPTO_RE = re.compile(r"^[A-Z0-9]+USDT$", re.IGNORECASE)
-_US_TICKER_RE = re.compile(r"^[A-Z]{1,6}(\.[A-Z]{1,2})?$", re.IGNORECASE)
+_US_TICKER_RE = re.compile(r"^[A-Z]{1,6}(?:\.[A-Z]{1,2}|-[A-Z])?$", re.IGNORECASE)
 
 
 def normalize_market(value: object) -> str:
@@ -37,6 +37,8 @@ def market_of_symbol(symbol: object) -> str:
     text = str(symbol or "").strip()
     if not text:
         return "CN"
+    if text.upper().endswith(".US"):
+        return "US"
     if _HK_RE.fullmatch(text):
         return "HK"
     if _CN_SUFFIX_RE.fullmatch(text) or _CN_NUMERIC_RE.fullmatch(text):

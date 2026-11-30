@@ -21,11 +21,11 @@ symbol → 市场推断规则（infer_market）：
 from __future__ import annotations
 
 import os
-import re
 from dataclasses import dataclass
 from enum import Enum
 
 from backend.shared.stock_utils import StockCodeUtil
+from backend.shared.symbol_market import market_of_symbol
 
 
 class Market(str, Enum):
@@ -48,7 +48,7 @@ _MARKET_CURRENCIES: dict[Market, str] = {
 SUPPORTED_BROKERS: dict[Market, tuple[str, ...]] = {
     Market.CN: ("qmt", "tdx"),
     Market.HK: ("futu", "tiger", "ib"),
-    Market.US: ("tiger", "ib", "futu"),
+    Market.US: ("longbridge", "tiger", "ib", "futu"),
     Market.FUTURES: ("ib",),
     Market.CRYPTO: (),
 }
@@ -162,33 +162,9 @@ def normalize_market(market: Market | str | None) -> Market:
         return Market.CN
 
 
-_HK_RE = re.compile(r"^\d{1,5}\.HK$", re.IGNORECASE)
-_CN_SUFFIX_RE = re.compile(r"^\d{6}\.(SH|SZ|BJ)$", re.IGNORECASE)
-_CN_NUMERIC_RE = re.compile(r"^\d{6}$")
-_FUTURES_RE = re.compile(r"\.(CN|FUT)$", re.IGNORECASE)
-_CRYPTO_RE = re.compile(r"^[A-Z0-9]+USDT$", re.IGNORECASE)
-_US_TICKER_RE = re.compile(r"^[A-Z]{1,6}(\.[A-Z]{1,2})?$", re.IGNORECASE)
-
-
 def infer_market(symbol: str) -> Market:
     """由标的代码推断所属市场（模拟引擎用信号代码选行情源/规则）。"""
-    text = str(symbol or "").strip()
-    if not text:
-        return Market.CN
-    if _HK_RE.fullmatch(text):
-        return Market.HK
-    if _CN_SUFFIX_RE.fullmatch(text) or _CN_NUMERIC_RE.fullmatch(text):
-        return Market.CN
-    if _FUTURES_RE.search(text):
-        return Market.FUTURES
-    # 上金所品种（Au99.99 / AG(T+D)）归期货
-    if "(T+D)" in text.upper() or re.fullmatch(r"[A-Z]{2}\d{2}\.\d{2}", text, re.IGNORECASE):
-        return Market.FUTURES
-    if _CRYPTO_RE.fullmatch(text):
-        return Market.CRYPTO
-    if _US_TICKER_RE.fullmatch(text):
-        return Market.US
-    return Market.CN
+    return Market(market_of_symbol(symbol))
 
 
 def _cn_numeric_code(symbol: str) -> str:

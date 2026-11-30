@@ -62,12 +62,14 @@ class PoolFilterOutcome:
         }
 
 
-def _norm_suffix(symbol: Any) -> str:
+def _norm_suffix(symbol: Any, market: str = "CN") -> str:
     """任意口径 → 后缀正典（600036.SH）。前后缀双口径输入均归一，可互查。"""
     raw = str(symbol or "").strip()
     if not raw:
         return ""
     try:
+        if market == "US":
+            return StockCodeUtil.to_us_suffix(raw)
         return StockCodeUtil.normalize(raw)
     except Exception:  # noqa: BLE001
         return raw
@@ -122,7 +124,8 @@ def filter_signals_by_pool(
         outcome.kept = items
         return outcome
 
-    allowed = {_norm_suffix(s) for s in (getattr(snapshot, "api_symbols", None) or [])}
+    market = getattr(snapshot, "market", "CN")
+    allowed = {_norm_suffix(s, market) for s in (getattr(snapshot, "api_symbols", None) or [])}
     allowed.discard("")
     outcome.pool_symbol_count = len(allowed)
 
@@ -142,7 +145,7 @@ def filter_signals_by_pool(
     kept: list[dict] = []
     dropped = 0
     for sig in items:
-        if _norm_suffix(sig.get(symbol_key)) in allowed:
+        if _norm_suffix(sig.get(symbol_key), market) in allowed:
             kept.append(sig)
         else:
             dropped += 1

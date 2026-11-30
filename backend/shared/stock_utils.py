@@ -67,6 +67,30 @@ class StockCodeUtil:
         return code
 
     @staticmethod
+    def to_us_suffix(code: str) -> str:
+        """美股股票/ETF 的后缀码，兼容裸 ticker 和 BRK-B 等类别股写法。"""
+        symbol = StockCodeUtil.normalize(code)
+        ticker = symbol.removesuffix(".US")
+        if ticker == symbol and ticker.endswith(("USDT", "USDC")):
+            raise ValueError("请输入美股股票或 ETF 代码")
+        if not re.fullmatch(r"[A-Z]{1,6}([.-][A-Z])?", ticker):
+            raise ValueError("请输入美股股票或 ETF 代码")
+        return f"{ticker.replace('-', '.')}.US"
+
+    @staticmethod
+    def trading_aliases(code: str) -> list[str]:
+        """查询委托/成交时兼容历史前缀式 A 股和裸代码、连字符类别股美股。"""
+        aliases = [StockCodeUtil.normalize(code), StockCodeUtil.to_prefix(code)]
+        try:
+            canonical = StockCodeUtil.to_us_suffix(code)
+        except ValueError:
+            pass
+        else:
+            ticker = canonical.removesuffix(".US")
+            aliases.extend([canonical, ticker, ticker.replace(".", "-")])
+        return list(dict.fromkeys(filter(None, aliases)))
+
+    @staticmethod
     def to_prefix(code: str) -> str:
         """转换为 prefix 格式 SH600000（过渡期兼容垫片，仅用于读老数据/老键）。
 

@@ -22,7 +22,7 @@ const MARKET_LABEL: Record<string, string> = {
 
 const T0_MARKETS = new Set(['HK', 'US', 'FUTURES', 'CRYPTO']);
 
-export const BrokerChannelCard: React.FC<{ market: string }> = ({ market }) => {
+export const BrokerChannelCard: React.FC<{ market: string; revision: number; onSelect: () => void }> = ({ market, revision, onSelect }) => {
     const [items, setItems] = useState<BrokerItem[]>([]);
     const [selected, setSelected] = useState<string | null>(null);
     const [loading, setLoading] = useState(false);
@@ -51,7 +51,7 @@ export const BrokerChannelCard: React.FC<{ market: string }> = ({ market }) => {
 
     useEffect(() => {
         void load();
-    }, [load]);
+    }, [load, revision]);
 
     const selectBroker = async (broker: string) => {
         setSaving(broker);
@@ -63,6 +63,7 @@ export const BrokerChannelCard: React.FC<{ market: string }> = ({ market }) => {
             });
             if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
             setSelected(broker);
+            onSelect();
             message.success(`已选择 ${broker.toUpperCase()} 作为该市场实盘通道`);
         } catch (e: any) {
             message.error(e?.message || '选择失败');

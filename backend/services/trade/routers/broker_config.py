@@ -22,16 +22,27 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
+from backend.services.trade.services.broker_settings import (
+    MARKET_BROKERS, _CONFIG_KEY, _SELECTED_KEY, read_broker_config as _read_config, resolved_broker, selected_broker,
+)
 from backend.services.trade_shared.deps import AuthContext, get_redis, require_admin
 from backend.services.trade_shared.redis_client import RedisClient
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-_CONFIG_KEY = "broker:config:{broker}"
+
 
 # 各券商的可配置字段定义：字段名 → 是否敏感（敏感字段只写不读）
 BROKER_FIELDS: dict[str, dict[str, bool]] = {
+    "longbridge": {
+        "region": False,
+        "app_key": True,
+        "app_secret": True,
+        "paper_token": True,
+        "live_token": True,
+        "sync_watchlist": False,
+    },
     "tiger": {
         "tiger_id": False,
         "rsa_private_key": True,
@@ -65,23 +76,16 @@ BROKER_FIELDS: dict[str, dict[str, bool]] = {
 }
 
 BROKER_LABELS = {
+    "longbridge": "长桥证券",
     "tiger": "老虎证券",
     "futu": "富途证券",
     "tdx": "通达信(TDX 桥)",
     "qmt_exec": "大 QMT(执行端)",
 }
 
-# 各市场可选的实盘券商（前端「券商接入」卡片按此渲染）
-MARKET_BROKERS: dict[str, list[str]] = {
-    "CN": ["qmt_exec", "tdx"],
-    "HK": ["futu", "tiger"],
-    "US": ["tiger", "futu"],
-    "FUTURES": [],
-    "CRYPTO": [],
-}
-
 # 「已配置」判定所需的最小字段集（缺省=全部字段非空）
 BROKER_REQUIRED: dict[str, tuple[str, ...]] = {
+    "longbridge": ("region", "app_key", "app_secret"),
     "tdx": ("bridge_url", "bridge_token"),
     "qmt_exec": ("enabled", "account_id"),
 }
@@ -132,21 +136,46 @@ def _normalize_broker(broker: str) -> str:
     return broker
 
 
-def _read_config(redis: RedisClient, broker: str) -> dict[str, str]:
-    if not redis.client:
-        return {}
-    try:
-        raw = redis.client.get(_CONFIG_KEY.format(broker=broker))
-        return json.loads(raw) if raw else {}
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("读取券商配置失败 broker=%s: %s", broker, exc)
-        return {}
-
-
 def _write_config(redis: RedisClient, broker: str, values: dict[str, str]) -> None:
     if not redis.client:
         raise HTTPException(status_code=503, detail="Redis 不可用")
     redis.client.set(_CONFIG_KEY.format(broker=broker), json.dumps(values, ensure_ascii=False))
+
+
+def _longbridge_settings(stored, changes, auth):
+    if stored and (stored.get("owner_user"), stored.get("owner_tenant")) != (
+        str(auth.user_id), auth.tenant_id
+    ):
+        raise HTTPException(403, "请由关联此长桥账户的管理员操作")
+    merged = {k: v.strip() for k, v in {**stored, **changes}.items() if v.strip()}
+    if merged.get("region") not in {"HK", "SG", "US"}:
+        raise HTTPException(422, "请选择长桥账户开户地区")
+    if merged.get("sync_watchlist", "false") not in {"true", "false"}:
+        raise HTTPException(422, "无效的自选同步开关")
+    if merged.get("paper_token") and merged["paper_token"] == merged.get("live_token"):
+        raise HTTPException(422, "长桥模拟账户和实盘账户须使用不同的授权")
+    merged.update(owner_user=str(auth.user_id), owner_tenant=auth.tenant_id)
+    return merged
+
+
+def _save_longbridge_settings(redis: RedisClient, changes: dict[str, str], auth: AuthContext) -> None:
+    from redis.exceptions import RedisError
+
+    if not redis.client:
+        raise HTTPException(503, "Redis 不可用")
+    key = _CONFIG_KEY.format(broker="longbridge")
+
+    def update(pipe):
+        raw = pipe.get(key)
+        merged = _longbridge_settings(json.loads(raw) if raw else {}, changes, auth)
+        pipe.multi()
+        pipe.set(key, json.dumps(merged))
+
+    # 账户归属和部分凭据更新必须针对同一版配置进行检查。
+    try:
+        redis.client.transaction(update, key)
+    except (RedisError, ValueError):
+        raise HTTPException(503, "暂时无法保存长桥配置") from None
 
 
 def _audit(action: str, auth: AuthContext, **detail: Any) -> None:
@@ -235,9 +264,6 @@ def get_broker_setting(broker: str, field: str, default: str = "") -> str:
         return ""
 
 
-_SELECTED_KEY = "broker:selected:{market}"
-
-
 @router.get("/broker-config-status")
 async def get_broker_config_status(
     market: str = "CN",
@@ -254,13 +280,16 @@ async def get_broker_config_status(
         configured = bool(stored) and all(
             str(stored.get(name, "") or "").strip() for name in required
         )
+        if broker == "longbridge":
+            configured = configured and bool(stored.get("live_token") or (
+                stored.get("region") in {"HK", "SG"} and stored.get("paper_token")
+            ))
         items.append({
             "broker": broker,
             "label": BROKER_LABELS.get(broker, broker),
             "configured": configured,
         })
-    selected_raw = redis.client.get(_SELECTED_KEY.format(market=market)) if redis.client else None
-    selected = (selected_raw or b"").decode() if isinstance(selected_raw, (bytes, bytearray)) else (selected_raw or "")
+    selected = resolved_broker(redis, market) if market == "US" else selected_broker(redis, market)
     return {
         "success": True,
         "market": market,
@@ -271,7 +300,7 @@ async def get_broker_config_status(
 
 class BrokerSelectUpdate(BaseModel):
     broker: str = Field(
-        ..., description="该市场使用的券商（tiger/futu/tdx/qmt_exec），空串=取消选择"
+        ..., description="该市场使用的券商（longbridge/tiger/futu/tdx/qmt_exec），空串恢复默认"
     )
 
 
@@ -317,6 +346,25 @@ async def test_broker_connection(
     """
     broker = _normalize_broker(broker)
     _audit("test", auth, broker=broker)
+    if broker == "longbridge":
+        from backend.services.trade.services.longbridge_broker import (
+            LongbridgeBroker, LongbridgeError,
+        )
+
+        changes = {
+            k: v for k, v in (payload.values if payload else {}).items()
+            if k in BROKER_FIELDS[broker] and v.strip()
+        }
+        values = _longbridge_settings(_read_config(redis, broker), changes, auth)
+        paper = (payload.trade_env if payload else None) != "REAL"
+        try:
+            account = await LongbridgeBroker(paper=paper, values=values).query_account(
+                auth.user_id, auth.tenant_id
+            )
+        except LongbridgeError as exc:
+            return {"success": False, "message": str(exc)}
+        label = "模拟" if paper else "实盘"
+        return {"success": True, "message": f"已连接长桥{label}账户，总资产 {account['total_asset']:.2f} USD"}
     if payload and payload.values:
         allowed = set(BROKER_FIELDS[broker])
         clean = {k: str(v).strip() for k, v in payload.values.items() if k in allowed and str(v).strip()}
@@ -455,15 +503,18 @@ async def update_broker_config(
         raise HTTPException(status_code=422, detail=f"无效字段: {', '.join(sorted(unknown))}")
 
     _validate_fields(payload.values)
-    stored = _read_config(redis, broker)
-    _guard_endpoint_change(broker, payload.values, stored)
-    for name, value in payload.values.items():
-        text = str(value or "").strip()
-        if text:
-            stored[name] = text
-        else:
-            stored.pop(name, None)  # 空值清除
-    _write_config(redis, broker, stored)
+    if broker == "longbridge":
+        _save_longbridge_settings(redis, payload.values, auth)
+    else:
+        stored = _read_config(redis, broker)
+        _guard_endpoint_change(broker, payload.values, stored)
+        for name, value in payload.values.items():
+            text = str(value or "").strip()
+            if text:
+                stored[name] = text
+            else:
+                stored.pop(name, None)  # 空值清除
+        _write_config(redis, broker, stored)
     # 审计只记字段名，不记值（值里可能有凭据）
     _audit("update", auth, broker=broker, fields=sorted(payload.values))
     if broker == "qmt_exec":

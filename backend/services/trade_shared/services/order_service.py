@@ -29,6 +29,7 @@ from backend.services.trade_shared.schemas.order import (
     OrderUpdate,
 )
 from backend.services.trade_shared.trade_config import settings
+from backend.shared.utc_datetime import utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -178,10 +179,7 @@ class OrderService:
         if query.symbol:
             from backend.shared.stock_utils import StockCodeUtil
 
-            _sfx = StockCodeUtil.normalize(query.symbol)
-            _pfx = StockCodeUtil.to_prefix(query.symbol)
-            _variants = [v for v in dict.fromkeys([_sfx, _pfx]) if v]
-            conditions.append(Order.symbol.in_(_variants))
+            conditions.append(Order.symbol.in_(StockCodeUtil.trading_aliases(query.symbol)))
         if query.status:
             conditions.append(Order.status == query.status)
         if query.side:
@@ -220,13 +218,13 @@ class OrderService:
         order.status = new_status
 
         if new_status == OrderStatus.SUBMITTED:
-            order.submitted_at = datetime.now()
+            order.submitted_at = utc_now()
         elif new_status == OrderStatus.FILLED:
-            order.filled_at = datetime.now()
+            order.filled_at = utc_now()
         elif new_status == OrderStatus.CANCELLED:
-            order.cancelled_at = datetime.now()
+            order.cancelled_at = utc_now()
         elif new_status == OrderStatus.EXPIRED:
-            order.expired_at = datetime.now()
+            order.expired_at = utc_now()
 
         if remarks:
             order.remarks = f"{order.remarks or ''} [{new_status.value.upper()}: {remarks}]"
@@ -249,7 +247,31 @@ class OrderService:
         from backend.shared.stock_utils import StockCodeUtil
 
         _norm_symbol = StockCodeUtil.normalize(order_data.symbol) or order_data.symbol.upper()
+        broker = None
+        if order_data.trading_mode in (TradingMode.REAL, TradingMode.SHADOW):
+            from backend.services.simulation.services.market_rules import infer_market
+            from backend.services.trade.services.broker_settings import resolved_broker
+
+            market = infer_market(_norm_symbol).value
+            broker = resolved_broker(self.redis, market)
+            if order_data.broker and broker != order_data.broker:
+                raise ValueError("美股券商通道已更改，请刷新后重试")
+            if broker == "longbridge":
+                from backend.services.trade.services.longbridge_broker import LongbridgeBroker
+                from backend.services.trade_shared.portfolio.models import Portfolio
+
+                _norm_symbol = StockCodeUtil.to_us_suffix(_norm_symbol)
+                LongbridgeBroker(self.redis, paper=order_data.trading_mode == TradingMode.SHADOW).verify_owner(
+                    str(user_id), tenant_id
+                )
+                if await self.db.scalar(select(Portfolio.id).where(
+                    Portfolio.id == order_data.portfolio_id, Portfolio.user_id == str(user_id),
+                    Portfolio.tenant_id == tenant_id, Portfolio.is_deleted.is_(False),
+                    Portfolio.status == "active",
+                )) is None:
+                    raise ValueError("请选择当前账户的有效组合")
         order = Order(
+            broker=broker,
             tenant_id=tenant_id,
             user_id=user_id,
             portfolio_id=order_data.portfolio_id,
@@ -293,6 +315,8 @@ class OrderService:
 
         if order.status != OrderStatus.PENDING:
             raise ValueError(f"Cannot update order in status: {order.status}")
+        if order.broker == "longbridge":
+            raise ValueError("长桥委托正在风控和报单，修改委托请先撤单")
 
         if update_data.quantity is not None:
             order.quantity = update_data.quantity

@@ -53,6 +53,7 @@ async def lifespan(app: FastAPI):
     tdx_account_sync_task = None
     qmt_account_sync_task = None
     qmt_exec_poller_task = None
+    longbridge_reconciler = None
     mirror_queue_drainer_task = None
     t1_unlock_task = None
     simulation_pending_order_task = None
@@ -129,6 +130,11 @@ async def lifespan(app: FastAPI):
         from backend.services.live_trading.services.tdx_account_sync_task import run_tdx_account_sync_task
 
         scanner_task = asyncio.create_task(run_order_timeout_scanner())
+        from backend.services.live_trading.services.longbridge_reconciliation import run_longbridge_reconciler
+
+        longbridge_reconciler = asyncio.create_task(
+            run_longbridge_reconciler(redis_client), name="longbridge-reconciler"
+        )
         margin_task = asyncio.create_task(run_margin_interest_scanner())
         snapshot_task = asyncio.create_task(run_portfolio_snapshot_task())
         ledger_settlement_task = asyncio.create_task(run_real_account_ledger_settlement_task())
@@ -366,7 +372,7 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.warning("trade risk trigger scanner stop failed: %s", e)
 
-    for task in (scanner_task, margin_task, snapshot_task, ledger_settlement_task, manual_execution_task, sandbox_signal_task, tdx_account_sync_task, qmt_account_sync_task, qmt_exec_poller_task, mirror_queue_drainer_task, t1_unlock_task, simulation_pending_order_task, corp_action_task, simulation_eod_task):
+    for task in (scanner_task, margin_task, snapshot_task, ledger_settlement_task, manual_execution_task, sandbox_signal_task, tdx_account_sync_task, qmt_account_sync_task, qmt_exec_poller_task, longbridge_reconciler, mirror_queue_drainer_task, t1_unlock_task, simulation_pending_order_task, corp_action_task, simulation_eod_task):
         if task is None:
             continue
         task.cancel()
@@ -483,10 +489,12 @@ app.include_router(replay_router)
 
 from backend.services.trade.routers.tdx_config import router as tdx_config_router
 from backend.services.trade.routers.broker_config import router as broker_config_router
+from backend.services.trade.routers.longbridge_workspace import router as longbridge_router
 from backend.services.trade.routers.qmt_mirror import router as qmt_mirror_router
 
 app.include_router(tdx_config_router, prefix="/api/v1", tags=["TDX-Bridge"])
 app.include_router(broker_config_router, prefix="/api/v1", tags=["Broker-Config"])
+app.include_router(longbridge_router, prefix="/api/v1", tags=["Longbridge"])
 app.include_router(qmt_mirror_router, prefix="/api/v1", tags=["QMT-Mirror"])
 
 app.add_middleware(

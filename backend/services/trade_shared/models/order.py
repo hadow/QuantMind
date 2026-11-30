@@ -4,8 +4,9 @@ Order Model
 
 import uuid
 
-from sqlalchemy import Boolean, Column, DateTime, Enum, Float, Index, Integer, String
+from sqlalchemy import Boolean, Column, Enum, Float, Index, Integer, String
 from sqlalchemy.dialects.postgresql import UUID
+from backend.shared.utc_datetime import UtcDateTime
 
 from .base import Base, TimestampMixin
 from .enums import (  # noqa: F401 (re-exported)
@@ -82,14 +83,15 @@ class Order(Base, TimestampMixin):
     commission = Column(Float, nullable=False, default=0.0)
 
     # Timestamps
-    submitted_at = Column(DateTime, nullable=True)
-    filled_at = Column(DateTime, nullable=True)
-    cancelled_at = Column(DateTime, nullable=True)
-    expired_at = Column(DateTime, nullable=True)
+    submitted_at = Column(UtcDateTime(), nullable=True)
+    filled_at = Column(UtcDateTime(), nullable=True)
+    cancelled_at = Column(UtcDateTime(), nullable=True)
+    expired_at = Column(UtcDateTime(), nullable=True)
 
     # Additional info
     client_order_id = Column(String(100), nullable=True, unique=True)
     exchange_order_id = Column(String(100), nullable=True)
+    broker = Column(String(32), nullable=True)
     remarks = Column(String(500), nullable=True)
     version = Column(Integer, nullable=False, default=1)
 

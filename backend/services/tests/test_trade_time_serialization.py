@@ -41,9 +41,9 @@ def test_trade_response_serializes_naive_datetimes_as_utc_iso():
     )
 
     dumped = payload.model_dump(mode="json")
-    assert dumped["executed_at"] == "2026-04-08T21:12:00+00:00"
-    assert dumped["created_at"] == "2026-04-08T21:12:01+00:00"
-    assert dumped["updated_at"] == "2026-04-08T21:12:02+00:00"
+    assert dumped["executed_at"] == "2026-04-08T21:12:00Z"
+    assert dumped["created_at"] == "2026-04-08T21:12:01Z"
+    assert dumped["updated_at"] == "2026-04-08T21:12:02Z"
 
 
 def test_order_response_serializes_naive_datetimes_as_utc_iso():
@@ -83,10 +83,10 @@ def test_order_response_serializes_naive_datetimes_as_utc_iso():
     )
 
     dumped = payload.model_dump(mode="json")
-    assert dumped["submitted_at"] == "2026-04-08T21:12:00+00:00"
-    assert dumped["filled_at"] == "2026-04-09T05:12:01+00:00"
-    assert dumped["created_at"] == "2026-04-08T21:11:59+00:00"
-    assert dumped["updated_at"] == "2026-04-08T21:12:02+00:00"
+    assert dumped["submitted_at"] == "2026-04-08T21:12:00Z"
+    assert dumped["filled_at"] == "2026-04-09T05:12:01Z"
+    assert dumped["created_at"] == "2026-04-08T21:11:59Z"
+    assert dumped["updated_at"] == "2026-04-08T21:12:02Z"
 
 
 def test_sim_trade_response_treats_naive_executed_at_as_utc_with_z():

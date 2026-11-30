@@ -15,6 +15,7 @@ from unittest import mock
 import pytest
 
 from backend.services.trade_shared.models.order import TradingMode
+from backend.services.trade.services.broker_settings import selected_broker
 from backend.services.trade.services.overseas_brokers import (
     TigerBroker,
     _tiger_contract,
@@ -22,7 +23,6 @@ from backend.services.trade.services.overseas_brokers import (
 from backend.services.live_trading.services.trading_engine import (
     TradingEngine,
     _infer_broker_market,
-    _selected_broker_type,
 )
 
 
@@ -300,13 +300,13 @@ def test_infer_broker_market_by_symbol():
 
 def test_selected_broker_type_reads_redis():
     redis = SimpleNamespace(client=SimpleNamespace(get=lambda key: b"tiger"))
-    assert _selected_broker_type(redis, "HK") == "tiger"
+    assert selected_broker(redis, "HK") == "tiger"
 
 
 def test_selected_broker_type_empty_when_redis_down():
-    assert _selected_broker_type(None, "HK") == ""
+    assert selected_broker(None, "HK") == ""
     redis = SimpleNamespace(client=SimpleNamespace(get=mock.Mock(side_effect=RuntimeError)))
-    assert _selected_broker_type(redis, "HK") == ""
+    assert selected_broker(redis, "HK") == ""
 
 
 def _engine_with_redis(selected: dict[str, str] | None = None) -> TradingEngine:
@@ -323,18 +323,18 @@ def _engine_with_redis(selected: dict[str, str] | None = None) -> TradingEngine:
     return engine
 
 
-def test_get_broker_real_falls_back_to_global_type():
+def test_get_broker_us_defaults_to_longbridge_when_global_is_domestic():
     engine = _engine_with_redis()
-    with mock.patch("backend.services.trade.services.trading_engine.settings.ENABLE_REAL_TRADING", True), \
-         mock.patch("backend.services.trade.services.trading_engine.settings.REAL_BROKER_TYPE", "tdx"):
+    with mock.patch("backend.services.live_trading.services.trading_engine.settings.ENABLE_REAL_TRADING", True), \
+         mock.patch("backend.services.live_trading.services.trading_engine.settings.REAL_BROKER_TYPE", "tdx"):
         broker = engine._get_broker(TradingMode.REAL, "AAPL")
-    assert broker.__class__.__name__ == "TdxBroker"
+    assert broker.__class__.__name__ == "LongbridgeBroker"
 
 
 def test_get_broker_real_routes_to_selected_tiger_for_us():
     engine = _engine_with_redis({"US": "tiger"})
-    with mock.patch("backend.services.trade.services.trading_engine.settings.ENABLE_REAL_TRADING", True), \
-         mock.patch("backend.services.trade.services.trading_engine.settings.REAL_BROKER_TYPE", "tdx"):
+    with mock.patch("backend.services.live_trading.services.trading_engine.settings.ENABLE_REAL_TRADING", True), \
+         mock.patch("backend.services.live_trading.services.trading_engine.settings.REAL_BROKER_TYPE", "tdx"):
         broker = engine._get_broker(TradingMode.REAL, "AAPL")
     assert isinstance(broker, TigerBroker)
 
@@ -343,15 +343,15 @@ def test_get_broker_real_routes_to_selected_futu_for_hk():
     from backend.services.trade.services.overseas_brokers import FutuBroker
 
     engine = _engine_with_redis({"HK": "futu"})
-    with mock.patch("backend.services.trade.services.trading_engine.settings.ENABLE_REAL_TRADING", True), \
-         mock.patch("backend.services.trade.services.trading_engine.settings.REAL_BROKER_TYPE", "tdx"):
+    with mock.patch("backend.services.live_trading.services.trading_engine.settings.ENABLE_REAL_TRADING", True), \
+         mock.patch("backend.services.live_trading.services.trading_engine.settings.REAL_BROKER_TYPE", "tdx"):
         broker = engine._get_broker(TradingMode.REAL, "0700.HK")
     assert isinstance(broker, FutuBroker)
 
 
 def test_get_broker_real_disabled_uses_paper_broker():
     engine = _engine_with_redis({"US": "tiger"})
-    with mock.patch("backend.services.trade.services.trading_engine.settings.ENABLE_REAL_TRADING", False):
+    with mock.patch("backend.services.live_trading.services.trading_engine.settings.ENABLE_REAL_TRADING", False):
         broker = engine._get_broker(TradingMode.REAL, "AAPL")
     assert broker.__class__.__name__ == "PaperTradingBroker"
 
@@ -366,7 +366,7 @@ def test_get_broker_cache_respects_market_and_type():
     from backend.services.trade.services.overseas_brokers import FutuBroker
 
     engine = _engine_with_redis({"US": "tiger", "HK": "futu"})
-    with mock.patch("backend.services.trade.services.trading_engine.settings.ENABLE_REAL_TRADING", True):
+    with mock.patch("backend.services.live_trading.services.trading_engine.settings.ENABLE_REAL_TRADING", True):
         us_broker = engine._get_broker(TradingMode.REAL, "AAPL")
         hk_broker = engine._get_broker(TradingMode.REAL, "0700.HK")
     assert isinstance(us_broker, TigerBroker)

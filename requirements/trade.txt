@@ -40,6 +40,7 @@ pyjwt==2.8.0
 bcrypt==4.1.2
 
 # ============ Trade Service Runtime ============
+longbridge==5.5.0
 slowapi==0.1.9
 # kubernetes removed for OSS edition
 # cos-python-sdk-v5 removed for OSS edition

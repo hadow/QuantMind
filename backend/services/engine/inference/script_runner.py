@@ -117,10 +117,10 @@ def _resolve_market_factor_data_dir(meta: dict) -> str:
         return _resolve_quantdb_data_dir()
 
 
-def _load_close_price_map(trade_date: str) -> dict[str, float]:
+def _load_close_price_map(trade_date: str, market: str = "CN") -> dict[str, float]:
     """从 QuantDB 日线 parquet 一次加载当日收盘价。
 
-    返回 {纯数字代码: close}，与 engine_signal_scores.symbol 口径一致。
+    美股使用 .US 标的，其余沿用原有数字键。
     历史补全 / 批量推理均应走本地 parquet，禁止逐股打远程行情 Redis。
     失败返回空 dict（expected_price 置空，不拖垮写库）。
     """
@@ -129,7 +129,12 @@ def _load_close_price_map(trade_date: str) -> dict[str, float]:
 
         day = date.fromisoformat(str(trade_date)[:10])
         dt = day.strftime("%Y%m%d")
-        base = Path(_resolve_quantdb_data_dir())
+        if market == "US":
+            from backend.services.engine.data_platform.quantus_hub import QuantUSDataHub
+
+            base = QuantUSDataHub.get_instance().data_dir
+        else:
+            base = Path(_resolve_quantdb_data_dir())
         frame = None
         # 交易参考价优先不复权；分区缺失时退回前复权
         for sub in ("daily_unadjusted", "daily_forward"):
@@ -164,6 +169,12 @@ def _load_close_price_map(trade_date: str) -> dict[str, float]:
             except (TypeError, ValueError):
                 continue
             if not (px > 0) or px != px:  # NaN
+                continue
+            if market == "US":
+                try:
+                    out[StockCodeUtil.to_us_suffix(raw_sym)] = px
+                except ValueError:
+                    pass
                 continue
             try:
                 norm = StockCodeUtil.normalize(raw_sym)
@@ -1162,7 +1173,7 @@ class InferenceScriptRunner:
             )
 
         # 解析信号
-        signals = self._parse_signals(str(out_file))
+        signals = self._parse_signals(str(out_file), market=model_market)
         if signals is None:
             return ExecutionResult(
                 success=False,
@@ -1209,17 +1220,18 @@ class InferenceScriptRunner:
         # partial_applied=True 时跳过 feature_runs 写入（各 run 独立并存，互不删除）。
         partial_applied = False
         if symbols:
+            normalize_target = StockCodeUtil.to_us_suffix if model_market == "US" else StockCodeUtil.normalize
             target_norm = set()
             for s in symbols:
                 try:
-                    target_norm.add(StockCodeUtil.normalize(s))
+                    target_norm.add(normalize_target(s))
                 except Exception:
                     target_norm.add(str(s).strip())
             kept = []
             dropped = 0
             for sig in signals:
                 try:
-                    sig_sym = StockCodeUtil.normalize(str(sig.get("symbol") or ""))
+                    sig_sym = normalize_target(str(sig.get("symbol") or ""))
                 except Exception:
                     sig_sym = str(sig.get("symbol") or "")
                 if sig_sym in target_norm:
@@ -1384,8 +1396,10 @@ class InferenceScriptRunner:
 
     @staticmethod
     def _normalize_code(code: str) -> str:
-        """提取纯 6 位数字代码，去掉 SH/SZ/BJ 前缀和 .SH/.SZ/.BJ 后缀。"""
+        """保留美股类别股与 .US 后缀，兼容境内模型的六位代码。"""
         c = code.strip().upper()
+        if c.endswith(".US"):
+            return StockCodeUtil.to_us_suffix(c)
         for prefix in ("SH", "SZ", "BJ"):
             if c.startswith(prefix):
                 c = c[len(prefix):]
@@ -1399,10 +1413,8 @@ class InferenceScriptRunner:
     ) -> tuple[list[str], list[str]]:
         """返回 (raw_symbols, plain_symbols)。
 
-        engine_signal_scores.symbol 约定为纯数字（600519，历史全库一致）。
-        QuantDB 直读模型的 symbol 是前缀（SH600097）或后缀（600097.SH），
-        落库/信号流/position_score 一律用归一后的纯数字；原始格式仅保留
-        给行情 Redis 查价（需要市场前缀定位 stock:{code}.SH）。
+        美股信号使用 AAPL.US、BRK.B.US。A 股保留历史六位数字口径，
+        同时保留原始格式供行情 Redis 查价。
         """
         raw = [str(s["symbol"]) for s in signals_sorted]
         return raw, [InferenceScriptRunner._normalize_code(x) for x in raw]
@@ -1432,7 +1444,7 @@ class InferenceScriptRunner:
         return sym_code in st_normalized if sym_code else False
 
     @staticmethod
-    def _parse_signals(file_path: str) -> list[dict] | None:
+    def _parse_signals(file_path: str, market: str = "CN") -> list[dict] | None:
         """从指定的 json 文件读取信号数组，解析成功后自动删除文件。返回 None 表示失败。"""
         p = Path(file_path)
         if not p.is_file():
@@ -1453,7 +1465,7 @@ class InferenceScriptRunner:
 
         # 获取 ST 股票列表（预计算标准化代码集合）。
         # 默认放开 ST（不再剔除）；仅 INFERENCE_EXCLUDE_ST=true 时恢复剔除。
-        exclude_st = InferenceScriptRunner._exclude_st_enabled()
+        exclude_st = market != "US" and InferenceScriptRunner._exclude_st_enabled()
         st_normalized: set[str] = set()
         if exclude_st:
             st_symbols = InferenceScriptRunner._get_st_symbols()
@@ -1466,52 +1478,57 @@ class InferenceScriptRunner:
             if isinstance(item, dict) and "symbol" in item and "score" in item:
                 try:
                     symbol = str(item["symbol"]).strip().upper()
-                    # 1. 排除 B 股: 上海 B (900xxx), 深圳 B (200xxx)
-                    if symbol.startswith("SH900") or symbol.startswith("SZ200"):
-                        continue
-                    if ".SH" in symbol and symbol.startswith("900"):
-                        continue
-                    if ".SZ" in symbol and symbol.startswith("200"):
-                        continue
-                    # 处理无前缀的纯数字
-                    if symbol.isdigit() and len(symbol) == 6:
-                        if symbol.startswith("900") or symbol.startswith("200"):
+                    if market == "US":
+                        symbol = StockCodeUtil.to_us_suffix(symbol)
+                    else:
+                        # 1. 排除 B 股: 上海 B (900xxx), 深圳 B (200xxx)
+                        if symbol.startswith("SH900") or symbol.startswith("SZ200"):
+                            continue
+                        if ".SH" in symbol and symbol.startswith("900"):
+                            continue
+                        if ".SZ" in symbol and symbol.startswith("200"):
+                            continue
+                        # 处理无前缀的纯数字
+                        if symbol.isdigit() and len(symbol) == 6:
+                            if symbol.startswith("900") or symbol.startswith("200"):
+                                continue
+
+                        # 2. 排除北交所: BJ 前缀或 .BJ 后缀，或数字开头 (43, 83, 87, 88)
+                        if symbol.startswith("BJ") or ".BJ" in symbol:
+                            continue
+                        if symbol.startswith(("43", "83", "87", "88", "92")):
                             continue
 
-                    # 2. 排除北交所: BJ 前缀或 .BJ 后缀，或数字开头 (43, 83, 87, 88)
-                    if symbol.startswith("BJ") or ".BJ" in symbol:
-                        continue
-                    if symbol.startswith(("43", "83", "87", "88", "92")):
-                        continue
-
-                    # 3. 排除指数代码: SH000xxx, SZ399xxx 等
-                    if symbol.startswith("SH000") or symbol.startswith("SZ399"):
-                        continue
-                    if symbol.startswith("000") and symbol.endswith(".SH"):
-                        continue
-                    if symbol.startswith("399") and symbol.endswith(".SZ"):
-                        continue
-
-                    # 4. 排除 ST/*ST 股票（代码匹配 + 名称匹配）。
-                    #    默认放开；仅 INFERENCE_EXCLUDE_ST=true 时启用。
-                    if exclude_st:
-                        sym_code = InferenceScriptRunner._normalize_code(symbol)
-                        if sym_code and sym_code in st_normalized:
+                        # 3. 排除指数代码: SH000xxx, SZ399xxx 等
+                        if symbol.startswith("SH000") or symbol.startswith("SZ399"):
                             continue
-                        # 名称包含 ST 的也要排除（兜底）
-                        name = str(item.get("name", "")).upper()
-                        if "ST" in name and ("*" in name or name.startswith("ST")):
+                        if symbol.startswith("000") and symbol.endswith(".SH"):
+                            continue
+                        if symbol.startswith("399") and symbol.endswith(".SZ"):
                             continue
 
-                    valid.append(
-                        {
-                            "symbol": str(item["symbol"]),
-                            "score": float(item["score"]),
-                            "consensus": int(item.get("consensus", 0)),
-                            "zfusion": float(item.get("zfusion", 0.0)),
-                            "detail": item.get("detail", {}),
-                        }
-                    )
+                        # 4. 排除 ST/*ST 股票（代码匹配 + 名称匹配）。
+                        #    默认放开；仅 INFERENCE_EXCLUDE_ST=true 时启用。
+                        if exclude_st:
+                            sym_code = InferenceScriptRunner._normalize_code(symbol)
+                            if sym_code and sym_code in st_normalized:
+                                continue
+                            # 名称包含 ST 的也要排除（兜底）
+                            name = str(item.get("name", "")).upper()
+                            if "ST" in name and ("*" in name or name.startswith("ST")):
+                                continue
+
+                    signal = {
+                        "symbol": symbol if market == "US" else str(item["symbol"]),
+                        "score": float(item["score"]),
+                        "zfusion": float(item.get("zfusion", 0.0)),
+                        "detail": item.get("detail", {}),
+                    }
+                    if market != "US" or "consensus" in item:
+                        signal["consensus"] = int(item.get("consensus", 0))
+                    if market == "US" and item.get("confidence") is not None:
+                        signal["confidence"] = float(item["confidence"])
+                    valid.append(signal)
                 except (ValueError, TypeError):
                     pass
         return valid if valid else None
@@ -1551,8 +1568,7 @@ class InferenceScriptRunner:
         """
         # 按分数降序排列，排名越靠前分数越高
         signals_sorted = sorted(signals, key=lambda x: x["score"], reverse=True)
-        # symbol 统一归一为纯数字（落库/信号流/position_score 约定），
-        # raw 保留原始格式给行情 Redis 查价
+        # 美股使用后缀式，境内股票保留既有的推理代码口径。
         raw_symbols, symbols = InferenceScriptRunner._normalize_signal_symbols(
             signals_sorted
         )
@@ -1561,9 +1577,13 @@ class InferenceScriptRunner:
         zfusion_list = [s.get("zfusion", 0.0) for s in signals_sorted]
         detail_list = [s.get("detail", {}) for s in signals_sorted]
         confidence_list = [s.get("confidence") for s in signals_sorted]
-        signal_sides = self._resolve_signal_sides(
-            scores, consensus_list, confidence_list
-        )
+        is_us_run = bool(symbols) and all(s.endswith(".US") for s in symbols)
+        if is_us_run:
+            if not any("consensus" in s for s in signals_sorted):
+                consensus_list = None
+            if not any(value is not None for value in confidence_list):
+                confidence_list = None
+        signal_sides = self._resolve_signal_sides(scores, consensus_list, confidence_list)
         feature_dim = max(1, self._resolve_expected_feature_dim())
         model_name = str(active_model_id or self.primary_model_id or "inference_script")
         feature_version = self._resolve_feature_version(model_name)
@@ -1608,15 +1628,24 @@ class InferenceScriptRunner:
                 )
             # 信号落库后：按当日截面算 position_score（凯利仓位建议）写回 quality JSONB。
             # 失败不影响主流程（信号已落库），仅告警。
-            try:
-                from backend.services.engine.inference.position_signal import (
-                    compute_position_scores,
-                    batch_update_quality,
-                )
-                preds = compute_position_scores(symbols, scores, signal_sides)
-                batch_update_quality(db, run_id, tenant_id, user_id, preds)
-            except Exception as exc:
-                logger.warning("[InferenceScriptRunner] position_score 计算失败（信号已落库，忽略）: %s", exc)
+            if not is_us_run:
+                # 该仓位模型按 A 股行业、市值档和收益率校准。
+                try:
+                    from backend.services.engine.inference.position_signal import (
+                        compute_position_scores,
+                        batch_update_quality,
+                    )
+                    preds = compute_position_scores(symbols, scores, signal_sides)
+                    batch_update_quality(db, run_id, tenant_id, user_id, preds)
+                except Exception as exc:
+                    logger.warning("[InferenceScriptRunner] position_score 计算失败（信号已落库，忽略）: %s", exc)
+            if is_us_run and not partial:
+                from backend.services.trade.services.longbridge_signals import publish_us_run
+
+                try:
+                    publish_us_run(db, tenant_id, str(user_id), run_id)
+                except Exception as exc:
+                    logger.warning("长桥自选同步失败 run=%s (%s)", run_id, type(exc).__name__)
         except Exception as exc:
             logger.error(f"[InferenceScriptRunner] 写库失败: {exc}")
             db.rollback()
@@ -1634,11 +1663,13 @@ class InferenceScriptRunner:
                     "signal_id": f"{run_id}-{idx:04d}",
                     "client_order_id": f"coid-{run_id}-{idx:04d}",
                     "symbol": sym,
+                    **({"side": signal_sides[idx]} if is_us_run else {}),
                     "score": score,
                     "quantity": 100,
                     "price": 0.0,
                 }
                 for idx, (sym, score) in enumerate(zip(symbols, scores, strict=True))
+                if not is_us_run or signal_sides[idx] in ("BUY", "SELL")
             ]
             publisher = EngineSignalStreamPublisher()
             publisher.mark_latest_run(
@@ -1659,7 +1690,8 @@ class InferenceScriptRunner:
             )
 
             # === 推送到通达信 (Top N 选股: 板块 + 预警 + 消息) ===
-            if os.getenv("ENABLE_TDX_PUSH", "").strip().lower() == "true":
+            if (symbols and all(s.isdigit() and len(s) == 6 for s in symbols)
+                    and os.getenv("ENABLE_TDX_PUSH", "").strip().lower() == "true"):
                 try:
                     import asyncio
 
@@ -2019,7 +2051,9 @@ class InferenceScriptRunner:
         # 历史补全与当日推理同源、一次加载；禁止对 ~5000 股逐个打远程行情 Redis
         # （此前单日写库因此卡在 5–7 分钟）。
         _ = raw_symbols  # 保留签名兼容；价格已不再依赖 Redis 前缀键
-        price_map = _load_close_price_map(inference_date)
+        is_us_run = bool(symbols) and all(s.endswith(".US") for s in symbols)
+        price_map = (_load_close_price_map(inference_date, "US") if is_us_run
+                     else _load_close_price_map(inference_date))
 
         score_sql = text("""
             INSERT INTO engine_signal_scores (
@@ -2059,8 +2093,8 @@ class InferenceScriptRunner:
             ):
                 quality_parts["confidence"] = round(float(confidence_list[idx]), 4)
             quality = json.dumps(quality_parts) if quality_parts else None
-            digits = re.sub(r"\D", "", str(sym))
-            expected_price = price_map.get(digits) if digits else None
+            price_key = sym if is_us_run else re.sub(r"\D", "", str(sym))
+            expected_price = price_map.get(price_key)
             price_by_sym[str(sym)] = expected_price
             score_rows.append(
                 {

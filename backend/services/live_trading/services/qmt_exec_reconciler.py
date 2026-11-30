@@ -30,6 +30,8 @@ from backend.services.trade_shared.models.enums import OrderSide, OrderStatus
 from backend.services.trade_shared.models.order import Order
 from backend.services.trade_shared.models.trade import Trade
 
+from backend.shared.utc_datetime import to_utc_iso, utc_now
+
 logger = logging.getLogger(__name__)
 
 # 桥/轮询上报的标准英文状态 → OrderStatus
@@ -105,7 +107,7 @@ async def resolve_order(
 ) -> tuple[Order | None, str]:
     """按 4 级优先级定位订单。返回 ``(order, matched_by)``。"""
     cid = str(client_order_id or "").strip()
-    filters = []
+    filters = [Order.broker.is_distinct_from("longbridge")]
     if tenant_id:
         filters.append(Order.tenant_id == tenant_id)
     if user_id is not None:
@@ -148,10 +150,7 @@ async def resolve_order(
         except ValueError:
             order_side = None
     if symbol_norm and order_side is not None:
-        # submitted_at 是 naive 本地时间（``Column(DateTime)`` + ``datetime.now()``），
-        # 这里必须用同样的口径取窗口下界；用 UTC 会因时区差把 15 分钟窗口
-        # 放大成 8 小时 15 分（容器 TZ=Asia/Shanghai），兜底匹配会命中陈旧订单。
-        recent_cutoff = datetime.now() - timedelta(minutes=_FALLBACK_WINDOW_MINUTES)
+        recent_cutoff = utc_now() - timedelta(minutes=_FALLBACK_WINDOW_MINUTES)
         result = await db.execute(
             select(Order)
             .where(
@@ -191,6 +190,7 @@ async def apply_execution_report(
     filled_price: Any = None,
     exchange_order_id: str = "",
     exchange_trade_id: str = "",
+    executed_at: datetime | None = None,
     message: str = "",
     error_code: str = "",
     report_symbol: str = "",
@@ -296,7 +296,7 @@ async def apply_execution_report(
                         trade_value=trade_value,
                         commission=0.0,
                         exchange_trade_id=trade_id,
-                        executed_at=datetime.now(),
+                        executed_at=executed_at or utc_now(),
                         remarks=(
                             (f"[{error_code}] " if error_code else "")
                             + str(message or "")
@@ -321,7 +321,7 @@ async def apply_execution_report(
             if total_quantity > 0 and filled_total >= total_quantity:
                 order.status = OrderStatus.FILLED
                 if getattr(order, "filled_at", None) is None:
-                    order.filled_at = datetime.now()
+                    order.filled_at = executed_at or utc_now()
             elif filled_total > 0 and normalized == OrderStatus.PARTIALLY_FILLED:
                 # 只有「部分成交」回报才落到 PARTIALLY_FILLED：部撤/撤单回报虽然
                 # filled_total > 0，状态必须是 CANCELLED（否则 cancelled_at 也不会落）。
@@ -331,7 +331,7 @@ async def apply_execution_report(
         order.status == OrderStatus.CANCELLED
         and getattr(order, "cancelled_at", None) is None
     ):
-        order.cancelled_at = datetime.now()
+        order.cancelled_at = utc_now()
 
     return order.status
 
@@ -351,7 +351,7 @@ def publish_order_event(redis: Any, order: Order, status: OrderStatus) -> None:
             "status": status.value,
             "symbol": order.symbol,
             "filled_quantity": float(order.filled_quantity or 0),
-            "timestamp": datetime.now().isoformat(),
+            "timestamp": to_utc_iso(utc_now()),
         }
         redis.publish_event("trading_events", event_data)
     except Exception as exc:  # noqa: BLE001

@@ -112,6 +112,7 @@ export const symbolToAppMarket = (raw: string): 'CN' | 'HK' | 'US' | 'CRYPTO' | 
     if (/^(SZ|SH|BJ)\d{6}$/.test(s) || /^\d{6}\.(SH|SZ|BJ)$/.test(s)) return 'CN';
     if (s.endsWith('.HK') || /^\d{5}$/.test(s)) return 'HK';
     if (/\.(CN|FUT|CNF)$/.test(s)) return 'FUTURES';
+    if (s.endsWith('.US')) return 'US';
     if (/USDT$|USDC$|^BTC|^ETH|^BNB|^SOL|^XRP|^DOGE/.test(s)) return 'CRYPTO';
     return 'US';
 };

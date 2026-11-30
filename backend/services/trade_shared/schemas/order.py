@@ -3,7 +3,7 @@ Order Schemas
 """
 
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import UUID4, BaseModel, ConfigDict, Field
 from pydantic import field_serializer
@@ -38,6 +38,7 @@ class OrderBase(BaseModel):
 class OrderCreate(OrderBase):
     """Create order schema"""
 
+    broker: Literal["longbridge"] | None = None
     portfolio_id: int = Field(..., gt=0)
     strategy_id: int | None = Field(None, gt=0)
     trading_mode: TradingMode | None = None
@@ -60,7 +61,7 @@ class OrderResponse(OrderBase):
     id: int
     order_id: UUID4
     tenant_id: str
-    user_id: int
+    user_id: int | str = Field(union_mode="left_to_right")
     portfolio_id: int
     strategy_id: int | None
     trading_mode: TradingMode
@@ -78,6 +79,7 @@ class OrderResponse(OrderBase):
     cancelled_at: datetime | None
     expired_at: datetime | None
     exchange_order_id: str | None
+    broker: str | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -102,7 +104,7 @@ class OrderResponse(OrderBase):
             shanghai_tz = timezone(timedelta(hours=8))
             aware_value = value.replace(tzinfo=shanghai_tz)
 
-        return aware_value.astimezone(timezone.utc).isoformat()
+        return aware_value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 class OrderCancelRequest(BaseModel):

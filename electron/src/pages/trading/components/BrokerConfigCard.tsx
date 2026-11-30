@@ -1,9 +1,10 @@
 /** 实盘券商接入配置卡：按市场可选，配置存 Trade Redis。 */
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, Button, Input, Select, Tag, Typography, message } from 'antd';
 import { BankOutlined, CheckCircleOutlined, ReloadOutlined } from '@ant-design/icons';
 import { authService } from '../../../features/auth/services/authService';
 import { SERVICE_URLS } from '../../../config/services';
+import { LongbridgeTradingPanel } from './LongbridgeTradingPanel';
 
 const { Text } = Typography;
 
@@ -19,6 +20,7 @@ const BROKERS_BY_MARKET: Record<string, { key: BrokerKey; label: string; desc: s
     { key: 'tiger', label: '老虎证券', desc: '纯云端 API，无需网关；SIM 模拟账户可直接演练' },
   ],
   US: [
+    { key: 'longbridge', label: '长桥证券', desc: '美股股票和 ETF，支持长桥模拟账户和实盘账户' },
     { key: 'tiger', label: '老虎证券', desc: '纯云端 API，无需网关；美股主力' },
     { key: 'futu', label: '富途证券', desc: '需本机常驻 FutuOpenD 网关' },
   ],
@@ -35,6 +37,18 @@ interface FieldDef {
 }
 
 const FIELD_DEFS: Record<BrokerKey, FieldDef[]> = {
+  longbridge: [
+    { name: 'region', label: '长桥账户开户地区', placeholder: '请选择开户地区', options: [
+      { value: 'HK', label: '香港' }, { value: 'SG', label: '新加坡' }, { value: 'US', label: '美国' },
+    ] },
+    { name: 'app_key', label: 'App Key', sensitive: true, placeholder: '长桥开放平台 App Key' },
+    { name: 'app_secret', label: 'App Secret', sensitive: true, placeholder: '长桥开放平台 App Secret' },
+    { name: 'paper_token', label: '模拟账户 Access Token', sensitive: true, placeholder: '香港或新加坡模拟账户专用' },
+    { name: 'live_token', label: '实盘账户 Access Token', sensitive: true, placeholder: '需要实盘交易时填写' },
+    { name: 'sync_watchlist', label: '美股推理完成后同步自选并通知', placeholder: '', options: [
+      { value: 'false', label: '手动同步' }, { value: 'true', label: '自动同步' },
+    ] },
+  ],
   qmt_exec: [
     { name: 'enabled', label: '启用执行端', placeholder: '', options: [
       { value: 'true', label: 'true（启用）' },
@@ -78,7 +92,7 @@ const FIELD_DEFS: Record<BrokerKey, FieldDef[]> = {
 
 const apiBase = `${SERVICE_URLS.API_GATEWAY}/api/v1`;
 
-export const BrokerConfigCard: React.FC<{ market: string }> = ({ market }) => {
+export const BrokerConfigCard: React.FC<{ market: string; revision: number; onSave: () => void }> = ({ market, revision, onSave }) => {
   const brokers = BROKERS_BY_MARKET[market.toUpperCase()] ?? [];
   const [selected, setSelected] = useState<BrokerKey | undefined>(brokers[0]?.key);
   const [values, setValues] = useState<Record<string, string>>({});
@@ -87,6 +101,8 @@ export const BrokerConfigCard: React.FC<{ market: string }> = ({ market }) => {
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [testMode, setTestMode] = useState('SHADOW');
+  const requestNumber = useRef(0);
 
   const authHeaders = () => {
     const token = authService.getAccessToken();
@@ -95,10 +111,13 @@ export const BrokerConfigCard: React.FC<{ market: string }> = ({ market }) => {
 
   const load = useCallback(async () => {
     if (!selected) return;
+    const number = ++requestNumber.current;
     setLoading(true);
     try {
       const resp = await fetch(`${apiBase}/broker-config/${selected}`, { headers: authHeaders() });
       const data = await resp.json();
+      if (number !== requestNumber.current) return;
+      if (!resp.ok) throw new Error(data.detail);
       const fields = data?.fields ?? {};
       const next: Record<string, string> = {};
       const conf: Record<string, boolean> = {};
@@ -114,7 +133,7 @@ export const BrokerConfigCard: React.FC<{ market: string }> = ({ market }) => {
     } catch {
       message.error('加载券商配置失败');
     } finally {
-      setLoading(false);
+      if (number === requestNumber.current) setLoading(false);
     }
   }, [selected]);
 
@@ -127,6 +146,7 @@ export const BrokerConfigCard: React.FC<{ market: string }> = ({ market }) => {
 
   useEffect(() => {
     void load();
+    return () => { requestNumber.current += 1; };
   }, [load]);
 
   const save = async () => {
@@ -148,6 +168,7 @@ export const BrokerConfigCard: React.FC<{ market: string }> = ({ market }) => {
       }
       message.success('券商配置已保存');
       await load();
+      onSave();
     } catch (e: any) {
       message.error(e?.message || '保存失败');
     } finally {
@@ -163,10 +184,10 @@ export const BrokerConfigCard: React.FC<{ market: string }> = ({ market }) => {
       const resp = await fetch(`${apiBase}/broker-config/${selected}/test`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...authHeaders() },
-        body: JSON.stringify({ values, trade_env: values.trade_env }),
+        body: JSON.stringify({ values, trade_env: selected === 'longbridge' ? testMode : values.trade_env }),
       });
       const data = await resp.json();
-      setTestResult({ ok: Boolean(data?.success), message: String(data?.message || '') });
+      setTestResult({ ok: resp.ok && Boolean(data?.success), message: String(data?.message || data?.detail || `HTTP ${resp.status}`) });
     } catch (e: any) {
       setTestResult({ ok: false, message: e?.message || '测试请求失败' });
     } finally {
@@ -204,7 +225,12 @@ export const BrokerConfigCard: React.FC<{ market: string }> = ({ market }) => {
         {brokers.map(({ key, label, desc }) => (
           <button
             key={key}
-            onClick={() => setSelected(key)}
+            disabled={saving || testing}
+            onClick={() => {
+              if (key !== selected) {
+                setValues({}); setConfigured({}); setTestResult(null); setSelected(key);
+              }
+            }}
             className={`px-3 py-2 rounded-xl text-xs font-bold border transition-colors text-left ${
               selected === key
                 ? 'bg-indigo-50 text-indigo-700 border-indigo-300 shadow-sm'
@@ -250,6 +276,9 @@ export const BrokerConfigCard: React.FC<{ market: string }> = ({ market }) => {
               配置步骤：① 在 Windows 上启动 TDX 桥（HTTP 服务）并确保通达信已登录；② 上方填写桥的 <b>局域网地址</b> 与 <b>Token</b>（两侧一致）；③ 保存后点「测试连接」应返回账户资金。注意：TDX 桥与 QMT 执行端是两条独立通道，同一市场只能选其一。
             </div>
           )}
+          {selected === 'longbridge' && <p className="text-xs text-gray-600">
+            在长桥开放平台为对应账户获取 API Key 授权。香港和新加坡实体支持券商模拟盘，美国实体支持实盘。
+          </p>}
           {FIELD_DEFS[selected].map(({ name, label, sensitive, placeholder, options }) => {
             const isConfigured = configured[name];
             return (
@@ -264,13 +293,16 @@ export const BrokerConfigCard: React.FC<{ market: string }> = ({ market }) => {
                 </div>
                 {options ? (
                   <Select
-                    value={values[name] || options[0].value}
+                    value={values[name] || (name === 'region' ? undefined : options[0].value)}
+                    placeholder={placeholder}
                     onChange={(v) => setValues({ ...values, [name]: v })}
                     style={{ width: 200 }}
                     options={options}
                   />
                 ) : (
                   <Input
+                    type={sensitive ? 'password' : 'text'}
+                    autoComplete={sensitive ? 'new-password' : 'off'}
                     value={values[name] ?? ''}
                     placeholder={sensitive ? `${placeholder}（已配置则留空保持不变）` : placeholder}
                     onChange={(e) => setValues({ ...values, [name]: e.target.value })}
@@ -280,12 +312,14 @@ export const BrokerConfigCard: React.FC<{ market: string }> = ({ market }) => {
             );
           })}
           <div className="flex items-center justify-between gap-2 pt-1">
-            <Button icon={<ReloadOutlined />} loading={testing} onClick={testConnection}>
+            {selected === 'longbridge' && <Select aria-label="测试账户" value={testMode} onChange={setTestMode}
+              options={[{ value: 'SHADOW', label: '测试模拟账户' }, { value: 'REAL', label: '测试实盘账户' }]} />}
+            <Button icon={<ReloadOutlined />} loading={testing} disabled={loading} onClick={testConnection}>
               测试连接
             </Button>
             <div className="flex gap-2">
               <Button onClick={() => void load()}>还原</Button>
-              <Button type="primary" loading={saving} onClick={save}>保存配置</Button>
+              <Button type="primary" loading={saving} disabled={loading} onClick={save}>保存配置</Button>
             </div>
           </div>
           {testResult && (
@@ -298,6 +332,7 @@ export const BrokerConfigCard: React.FC<{ market: string }> = ({ market }) => {
           )}
         </div>
       )}
+      {selected === 'longbridge' && <LongbridgeTradingPanel revision={revision} />}
     </div>
   );
 };

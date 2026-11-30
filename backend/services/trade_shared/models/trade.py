@@ -3,10 +3,9 @@ Trade Model
 """
 
 import uuid
-from datetime import datetime
-
-from sqlalchemy import Boolean, Column, DateTime, Enum, Float, ForeignKey, Index, Integer, String
+from sqlalchemy import Boolean, Column, Enum, Float, ForeignKey, Index, Integer, String
 from sqlalchemy.dialects.postgresql import UUID
+from backend.shared.utc_datetime import UtcDateTime, utc_now
 
 from .base import Base, TimestampMixin
 from .order import OrderSide, PositionSide, TradeAction, TradingMode
@@ -66,7 +65,7 @@ class Trade(Base, TimestampMixin):
     total_fee = Column(Float, nullable=False, default=0.0)
 
     # Timestamps
-    executed_at = Column(DateTime, nullable=False, default=datetime.now)
+    executed_at = Column(UtcDateTime(), nullable=False, default=utc_now)
 
     # Exchange info
     exchange_trade_id = Column(String(100), nullable=True)

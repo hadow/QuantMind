@@ -41,7 +41,7 @@ interface SettingsCenterProps {
 }
 
 const SettingsCenter: React.FC<SettingsCenterProps> = ({ userId, isActive }) => {
-    const currentMarket = useAppSelector(selectCurrentMarket);
+  const currentMarket = useAppSelector(selectCurrentMarket);
   const apiGatewayBase = SERVICE_URLS.API_GATEWAY.replace(/\/+$/, '');
   const authHeader = () => ({
     'Content-Type': 'application/json',
@@ -57,7 +57,15 @@ const SettingsCenter: React.FC<SettingsCenterProps> = ({ userId, isActive }) => 
 
   const [activeTab, setActiveTab] = useState<'credentials' | 'brokers' | 'mirror'>('credentials');
 
-  // 实盘相关入口暂不开放，仅保留凭证管理
+  const isAdmin = useAppSelector(state => Boolean(state.auth.user?.is_admin));
+  const showBrokerSettings = currentMarket === 'US' && isAdmin;
+  const [brokerRevision, setBrokerRevision] = useState(0);
+  const refreshBrokers = () => setBrokerRevision(value => value + 1);
+  useEffect(() => {
+    if (!showBrokerSettings) setActiveTab('credentials');
+  }, [showBrokerSettings]);
+
+  // 大 QMT 真单镜像单独控制
   const SHOW_REAL_ENTRIES = false;
 
   const handleCopy = async (text: string, key: string) => {
@@ -126,7 +134,7 @@ const SettingsCenter: React.FC<SettingsCenterProps> = ({ userId, isActive }) => 
       <div className="px-4 pt-4 pb-3 border-b border-gray-200 bg-gray-50/30 shrink-0">
         <h3 className="text-xl font-bold text-gray-800 flex items-center">
           <Settings className="mr-3 text-blue-600" size={24} />
-          模拟交易设置
+          {showBrokerSettings ? '交易设置' : '模拟交易设置'}
         </h3>
         <p className="text-xs text-gray-500 mt-1">
           管理接入凭证与 API 密钥。
@@ -146,7 +154,7 @@ const SettingsCenter: React.FC<SettingsCenterProps> = ({ userId, isActive }) => 
           <Key size={13} className="inline mr-1.5 -mt-0.5" />
           接入凭证 / API 密钥
         </button>
-        {SHOW_REAL_ENTRIES && (
+        {showBrokerSettings && (
         <button
           onClick={() => setActiveTab('brokers')}
           className={`px-4 py-2 rounded-xl text-xs font-bold transition-colors ${
@@ -156,7 +164,7 @@ const SettingsCenter: React.FC<SettingsCenterProps> = ({ userId, isActive }) => 
           }`}
         >
           <BankOutlined className="inline mr-1.5 -mt-0.5" />
-          券商实盘接入
+          美股券商交易
         </button>
         )}
         {SHOW_REAL_ENTRIES && currentMarket === 'CN' && (
@@ -270,16 +278,15 @@ const SettingsCenter: React.FC<SettingsCenterProps> = ({ userId, isActive }) => 
         </div>
         </div>
 
-        {/* 券商实盘接入卡片（仅保留模拟交易：不挂载，避免触发实盘接口与轮询；恢复把 SHOW_REAL_ENTRIES 置 true） */}
-        {SHOW_REAL_ENTRIES && (
+        {showBrokerSettings && activeTab === 'brokers' && (
         <div
           className={`h-full bg-white rounded-3xl border border-gray-200 shadow-sm overflow-y-auto custom-scrollbar ${
             activeTab === 'brokers' ? '' : 'hidden'
           }`}
         >
           <div className="p-5 space-y-4">
-            <BrokerChannelCard market={currentMarket} />
-            <BrokerConfigCard market={currentMarket} />
+            <BrokerChannelCard market={currentMarket} revision={brokerRevision} onSelect={refreshBrokers} />
+            <BrokerConfigCard market={currentMarket} revision={brokerRevision} onSave={refreshBrokers} />
           </div>
         </div>
         )}

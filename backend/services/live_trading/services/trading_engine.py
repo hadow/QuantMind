@@ -18,6 +18,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.services.trade_shared.models.order import Order, OrderStatus, TradingMode
 from backend.services.trade_shared.redis_client import RedisClient
 from backend.services.live_trading.services.broker_client import BaseBroker, create_broker
+from backend.services.trade.services.broker_settings import resolved_broker
+from backend.services.trade.services.longbridge_broker import LongbridgeBroker, SubmissionUnknown
 from backend.services.live_trading.services.risk_service import RiskService
 from backend.services.trade_shared.services.trade_service import TradeService
 from backend.services.trade_shared.trade_config import settings
@@ -46,18 +48,6 @@ def _infer_broker_market(symbol: str | None) -> str:
         return "CN"
 
 
-def _selected_broker_type(redis: RedisClient, market: str) -> str:
-    """读取用户在「券商接入」页为某市场选定的券商（tiger/futu/qmt/tdx/qmt_exec）。"""
-    try:
-        if redis and redis.client:
-            raw = redis.client.get(f"broker:selected:{market}")
-            if raw:
-                return raw.decode() if isinstance(raw, (bytes, bytearray)) else str(raw)
-    except Exception:  # noqa: BLE001
-        pass
-    return ""
-
-
 class TradingEngine:
     """
     交易执行引擎
@@ -77,25 +67,22 @@ class TradingEngine:
         self._broker_cache: dict[str, BaseBroker] = {}
 
     def _get_broker(
-        self, trading_mode: TradingMode, symbol: str | None = None
+        self, trading_mode: TradingMode, symbol: str | None = None, *, route: str | None = None
     ) -> BaseBroker:
         """
         按订单 trading_mode 取 broker:
           - REAL/SHADOW 且启用实盘 → 按标的市场路由券商：
-            broker:selected:{market}（用户在「券商接入」页选定，tiger/futu/tdx/qmt_exec）
-            优先，未选定回退 settings.REAL_BROKER_TYPE
+            broker:selected:{market}（用户在「券商接入」页选定）
+            优先；美股缺省使用长桥或已配置的全局海外券商。
           - 其余 (SIMULATION/BACKTEST) → PaperTradingBroker (本地模拟撮合)
         通过缓存避免重复构造。
         """
         mode = (trading_mode or TradingMode.SIMULATION).value
-        enable_real = getattr(settings, "ENABLE_REAL_TRADING", False)
         broker_type = getattr(settings, "REAL_BROKER_TYPE", "tdx")
         market = "CN"
-        if mode in ("REAL", "SHADOW") and enable_real:
+        if mode in ("REAL", "SHADOW"):
             market = _infer_broker_market(symbol)
-            selected = _selected_broker_type(self.redis, market)
-            if selected:
-                broker_type = selected
+            broker_type = route or resolved_broker(self.redis, market)
             logger.info(
                 "[TradingEngine] REAL broker selected: market=%s broker_type=%s symbol=%s",
                 market,
@@ -107,10 +94,11 @@ class TradingEngine:
             return self._broker_cache[cache_key]
 
         enable_real = getattr(settings, "ENABLE_REAL_TRADING", False)
-        if mode in ("REAL", "SHADOW") and enable_real:
+        if mode in ("REAL", "SHADOW") and (enable_real or broker_type == "longbridge"):
             broker = create_broker(
                 enable_real=True,
                 broker_type=broker_type,
+                paper=mode == "SHADOW",
                 redis_client=self.redis,
                 market_url=getattr(
                     settings, "MARKET_DATA_SERVICE_URL", "http://stream-gateway:8003"
@@ -131,6 +119,18 @@ class TradingEngine:
         """Submit order for execution"""
         try:
             tenant_id = (tenant_id or "").strip() or order.tenant_id or "default"
+            if (not getattr(order, "broker", None)
+                    and order.trading_mode in (TradingMode.SHADOW, TradingMode.REAL)
+                    and isinstance(self.broker_for_order(order), LongbridgeBroker)):
+                return {
+                    "success": False, "order_id": str(order.order_id), "status": order.status.value,
+                    "message": "此存量委托的原券商未知，请在原券商核对",
+                }
+            if getattr(order, "broker", None) == "longbridge":
+                await self.db.refresh(order, with_for_update=True)
+                if order.status != OrderStatus.PENDING:
+                    return {"success": False, "order_id": str(order.order_id),
+                            "status": order.status.value, "message": "订单已处理"}
 
             # Use OrderService for status transition
             await self.order_service.transition_order_status(order, OrderStatus.SUBMITTED)
@@ -142,14 +142,14 @@ class TradingEngine:
 
             # 仅在未被 Broker 拒绝时尝试同步账户状态（严格以 broker 回报为准）
             tenant_id = (tenant_id or "").strip() or "default"
-            if order.status != OrderStatus.REJECTED:
+            if order.status != OrderStatus.REJECTED and getattr(order, "broker", None) != "longbridge":
                 await self._sync_account_to_redis(tenant_id, order.user_id)
 
             return {
-                "success": True,
+                "success": order.status != OrderStatus.REJECTED,
                 "order_id": str(order.order_id),
                 "status": order.status.value,
-                "message": "Order submitted successfully",
+                "message": order.remarks if order.status == OrderStatus.REJECTED else "Order submitted successfully",
             }
 
         except Exception as e:
@@ -174,7 +174,8 @@ class TradingEngine:
         通过 Broker 执行订单 (工业级防御性实现)
         原则：本地 PENDING 记录必须先于外部动作。
         """
-        broker = self._get_stock_broker(order.trading_mode, order.symbol)
+        broker = self.broker_for_order(order)
+        accepted_by_longbridge = False
 
         try:
             # 1. 外部请求阶段 (此时本地 order.status 应已为 SUBMITTED 并落库)
@@ -192,7 +193,9 @@ class TradingEngine:
                 "tenant_id": tenant_id,
             }
             if "client_order_id" in inspect.signature(broker.place_order).parameters:
-                place_order_kwargs["client_order_id"] = order.client_order_id
+                place_order_kwargs["client_order_id"] = (
+                    str(order.order_id) if isinstance(broker, LongbridgeBroker) else order.client_order_id
+                )
             if "trade_action" in inspect.signature(broker.place_order).parameters:
                 place_order_kwargs["trade_action"] = (
                     str(getattr(order.trade_action, "value", order.trade_action) or "").strip().lower() or None
@@ -205,6 +208,8 @@ class TradingEngine:
                 place_order_kwargs["is_margin_trade"] = bool(getattr(order, "is_margin_trade", False))
 
             result = await broker.place_order(**place_order_kwargs)
+
+            accepted_by_longbridge = isinstance(broker, LongbridgeBroker) and result.success
 
             # 2. 回执处理阶段 (必须保证事务原子性)
             if not result.success:
@@ -263,7 +268,7 @@ class TradingEngine:
                 # 标记等待 ACK，供短超时扫描器兜底，避免长期停留 submitted 造成“假成功”。
                 marker = "[AWAITING_BRIDGE_ACK]"
                 base_remarks = (order.remarks or "").strip()
-                if marker not in base_remarks:
+                if not isinstance(broker, LongbridgeBroker) and marker not in base_remarks:
                     order.remarks = (f"{base_remarks} {marker}").strip()
                 await self.db.commit()
                 await self.db.refresh(order)
@@ -285,6 +290,14 @@ class TradingEngine:
                     )
                 )
 
+        except SubmissionUnknown as exc:
+            order.remarks = str(exc)
+            try:
+                await self.db.commit()
+            except Exception:
+                # SUBMITTED 已先落库。即使备注写入失败也继续等待原账户的真实回报。
+                await self.db.rollback()
+                await self.db.refresh(order)
         except asyncio.TimeoutError:
             # 关键：超时绝对不能直接标记为失败，因为单子可能已经发给交易所了
             logger.error(f"⚠️ 下单请求超时 (ID: {order.order_id})。状态未知，进入人工核实流程。")
@@ -311,6 +324,12 @@ class TradingEngine:
                 )
             )
         except Exception as e:
+            if accepted_by_longbridge:
+                # 本地受理回执落库失败，原 SUBMITTED 已持久化，可凭 UUID 从柜台恢复。
+                await self.db.rollback()
+                await self.db.refresh(order)
+                logger.warning("长桥受理回执待恢复 order_id=%s", order.order_id)
+                return
             logger.error(f"❌ Broker 执行崩溃 (ID: {order.order_id}): {e}", exc_info=True)
             # 对于非超时类的明确异常，可以尝试标记为拒绝
             await self.order_service.transition_order_status(order, OrderStatus.REJECTED, remarks=f"执行异常: {str(e)}")
@@ -332,6 +351,11 @@ class TradingEngine:
     ) -> BaseBroker:
         """内部辅助：获取并校验 broker"""
         return self._get_broker(trading_mode, symbol)
+
+    def broker_for_order(self, order: Order) -> BaseBroker:
+        if getattr(order, "broker", None):
+            return self._get_broker(order.trading_mode, order.symbol, route=order.broker)
+        return self._get_stock_broker(order.trading_mode, order.symbol)
 
     async def _sync_account_to_redis(self, tenant_id: str, user_id: int):
         """
@@ -403,24 +427,32 @@ class TradingEngine:
             if order.status in [OrderStatus.FILLED, OrderStatus.CANCELLED]:
                 return False
 
+            if getattr(order, "broker", None) == "longbridge" and not order.exchange_order_id:
+                return False
             # 向 Broker（QMT）发出撤单指令，最终状态以异步回报为准。
             if order.exchange_order_id or order.client_order_id:
                 try:
-                    broker = self._get_broker(order.trading_mode, order.symbol)
-                    await broker.cancel_order(
+                    broker = self.broker_for_order(order)
+                    if isinstance(broker, LongbridgeBroker) and order.broker != "longbridge":
+                        return False
+                    accepted = await broker.cancel_order(
                         str(order.exchange_order_id or ""),
                         user_id=str(order.user_id),
                         tenant_id=str(order.tenant_id or "default"),
-                        client_order_id=str(order.client_order_id or ""),
+                        client_order_id=str(order.order_id if order.broker == "longbridge" else order.client_order_id or ""),
                         symbol=str(order.symbol or ""),
                         side=str(order.side.value if hasattr(order.side, "value") else order.side or ""),
                     )
+                    if order.broker == "longbridge":
+                        return accepted
                 except Exception as broker_err:
                     logger.warning(
                         "broker cancel_order failed for order %s: %s",
                         order.order_id,
                         broker_err,
                     )
+                    if order.broker == "longbridge":
+                        return False
 
             await self.order_service.transition_order_status(
                 order,
@@ -443,7 +475,9 @@ class TradingEngine:
         is_market_order = str(getattr(order.order_type, "value", order.order_type) or "").lower() == "market"
         if order_val <= 0 and order.quantity > 0:
             try:
-                broker = self._get_broker(order.trading_mode, order.symbol)
+                broker = self.broker_for_order(order)
+                if isinstance(broker, LongbridgeBroker):
+                    broker.verify_owner(user_id, order.tenant_id)
                 quote = await broker.query_quote(order.symbol)
                 if quote and quote.get("last_price"):
                     last_price = float(quote.get("last_price"))
@@ -502,7 +536,18 @@ class TradingEngine:
             logger.warning(f"Failed to read portfolio cash from DB: {e}")
 
         # REAL 模式优先使用最新账户快照的 available_cash，与手动任务买单预算口径一致。
-        if trading_mode_value == "REAL":
+        if getattr(order, "broker", None) == "longbridge":
+            try:
+                account = await self.broker_for_order(order).query_account(user_id, order.tenant_id)
+                available_cash = max(0, account["available_cash"])
+                portfolio_value = account["total_asset"]
+                if order.side.value == "sell" and order.quantity > account["positions"].get(
+                    order.symbol, {}
+                ).get("available_volume", 0):
+                    return {"passed": False, "violations": [{"rule": "available_volume", "message": "长桥可卖股数不足"}]}
+            except Exception:
+                return {"passed": False, "violations": [{"rule": "broker_account", "message": "无法读取对应长桥账户的可用资金和持仓"}]}
+        elif trading_mode_value == "REAL":
             try:
                 from backend.services.live_trading.routers.real_trading_utils import (
                     _fetch_latest_real_account_snapshot,
@@ -530,7 +575,7 @@ class TradingEngine:
                 logger.warning(f"Failed to read available_cash from snapshot: {e}")
 
         # 兼容兜底：若本地库读取不到，再尝试旧远程接口。
-        if available_cash <= 0:
+        if available_cash <= 0 and getattr(order, "broker", None) != "longbridge":
             available_cash = await remote_service.get_portfolio_cash(order.portfolio_id, user_id)
         if portfolio_value <= 0:
             portfolio_value = available_cash
@@ -540,13 +585,24 @@ class TradingEngine:
 
         from sqlalchemy import func
 
-        today = date.today()
+        today_start = datetime.combine(date.today(), datetime.min.time())
+        channel_filters = []
+        if getattr(order, "broker", None) == "longbridge":
+            from zoneinfo import ZoneInfo
+
+            # created_at 是遗留的进程本地墙钟列，美股日界来自纽约交易日历。
+            ny_start = datetime.now(ZoneInfo("America/New_York")).replace(
+                hour=0, minute=0, second=0, microsecond=0
+            )
+            today_start = ny_start.astimezone().replace(tzinfo=None)
+            channel_filters = [Order.broker == "longbridge", Order.trading_mode == order.trading_mode]
         # 统计该用户在当前租户下今天的订单总数 (排除已拒绝的，保留待成交、已成交等)
         stmt = select(func.count(Order.id)).where(
             and_(
                 Order.user_id == str(user_id),
                 Order.tenant_id == order.tenant_id,
-                Order.created_at >= datetime.combine(today, datetime.min.time()),
+                Order.created_at >= today_start,
+                *channel_filters,
                 Order.status != OrderStatus.REJECTED,
             )
         )
